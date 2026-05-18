@@ -63,6 +63,8 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - real-connect 時は `/tmp/vpngate-oneclick-runtime` を出力先として使います。
 - 理由は、管理者権限で起動した OpenVPN が `Documents` 配下の `.ovpn` を読めない場合があるためです。
 - `Settings...` では今後、候補数や国リスト構成を変更できるようにする予定です。
+- real-connect は `/tmp/vpngate-oneclick-runtime/run_openvpn.sh` から OpenVPN をバックグラウンド起動します。
+- PID は `/tmp/vpngate-oneclick-runtime/openvpn.pid` で管理します。
 
 想定コマンド:
 
@@ -111,6 +113,8 @@ python3 vpngate_connect.py --country JP --top 3 --connect --openvpn-path /opt/ho
 - 開発版の `Disconnect` は `pkill openvpn` を管理者権限で実行します。
 - この方式では、他の OpenVPN 接続もまとめて止める可能性があります。
 - real-connect 時の接続プロセス監視は開発版の暫定実装で、`osascript` とログ監視の制限があります。
+- Disconnect は原則 PID ファイルの対象だけを停止し、PID がない場合のみ fallback として `pkill openvpn` を使います。
+- 開発版ではアプリ終了後も OpenVPN プロセスが残る可能性があります。
 
 ## 今後の課題
 

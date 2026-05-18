@@ -60,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        appState.logApplicationWillTerminate()
         appState.disconnectIfNeededBeforeQuit()
     }
 
@@ -70,7 +71,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = item
         menu = buildMenu()
         statusItem?.menu = menu
-        appState.logAppStarted()
         logMenuRebuilt()
     }
 
