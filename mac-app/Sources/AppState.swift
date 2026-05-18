@@ -5,13 +5,23 @@ import SwiftUI
 @MainActor
 final class AppState: ObservableObject {
     @Published var statusMessage = "Idle"
-    @Published var lastIPv4: String?
+    @Published var currentIPv4 = "Unknown"
     @Published var isProcessRunning = false
     @Published var dryRun = true
+    @Published var topCandidates = 3
+    @Published var preferTCP443 = false
+    @Published var preferUDP = false
+    @Published var connectedCountryCode: String?
+    @Published var connectedCountryName: String?
 
     private var currentProcess: Process?
-    private var recentOutput = ""
     private var currentLogFileURL: URL?
+    private var baselineIPv4: String?
+    private var pendingCountryCode: String?
+    private var pendingCountryName: String?
+    private var monitorTimer: DispatchSourceTimer?
+    private var didNotifyConnected = false
+    private var isCheckingIPv4 = false
 
     private let sourceFileURL = URL(fileURLWithPath: #filePath)
 
@@ -64,15 +74,18 @@ final class AppState: ObservableObject {
             at: logsDirectoryURL,
             withIntermediateDirectories: true
         )
-        let logURL = logsDirectoryURL.appendingPathComponent("swift_app_launcher.log")
-        appendText("VPNGateOneClick app started\n", to: logURL)
+        appendText(
+            "VPNGateOneClick app started\n",
+            to: logsDirectoryURL.appendingPathComponent("swift_app_launcher.log")
+        )
     }
 
     func disconnectIfNeededBeforeQuit() {
         currentProcess?.terminate()
+        stopConnectionMonitor()
     }
 
-    func connect(countryCode: String) {
+    func connect(countryCode: String, countryName: String) {
         guard currentProcess == nil else {
             statusMessage = "Failed"
             showAlert(title: "Connection failed", message: "A process is already running.")
@@ -89,13 +102,16 @@ final class AppState: ObservableObject {
             withIntermediateDirectories: true
         )
         currentLogFileURL = makeAppLogFileURL(countryCode: countryCode)
-        recentOutput = ""
-
-        let process = Process()
-        process.currentDirectoryURL = repoRootURL
+        didNotifyConnected = false
+        pendingCountryCode = countryCode
+        pendingCountryName = countryName
+        baselineIPv4 = currentIPv4 == "Unknown" ? nil : currentIPv4
         if !dryRun {
             prepareRuntimeDirectories()
         }
+
+        let process = Process()
+        process.currentDirectoryURL = repoRootURL
         configureProcess(
             process,
             scriptURL: scriptURL,
@@ -106,16 +122,27 @@ final class AppState: ObservableObject {
             try process.run()
             currentProcess = process
             isProcessRunning = true
-            statusMessage = dryRun ? "Generating config..." : "Connecting..."
+            statusMessage = dryRun
+                ? "Generating config..."
+                : "Connecting to \(countryName)..."
+            if !dryRun {
+                startConnectionMonitor()
+            }
         } catch {
             statusMessage = "Failed"
             showAlert(title: "Connection failed", message: "Open Latest Log for details.")
         }
     }
 
-    func disconnect() {
-        let launcherLogURL = logsDirectoryURL.appendingPathComponent("swift_app_launcher.log")
-        appendText("Disconnect clicked\n", to: launcherLogURL)
+    func disconnect(
+        nextCountryCode: String? = nil,
+        nextCountryName: String? = nil,
+        suppressAlert: Bool = false
+    ) {
+        appendText(
+            "Disconnect clicked\n",
+            to: logsDirectoryURL.appendingPathComponent("swift_app_launcher.log")
+        )
         statusMessage = "Disconnecting..."
 
         if let process = currentProcess {
@@ -123,38 +150,29 @@ final class AppState: ObservableObject {
             currentProcess = nil
             isProcessRunning = false
         }
+        stopConnectionMonitor()
 
-        appendText("Attempting to stop openvpn\n", to: launcherLogURL)
-        runStopOpenVPNCommand(logURL: launcherLogURL)
+        appendText(
+            "Attempting to stop openvpn\n",
+            to: logsDirectoryURL.appendingPathComponent("swift_app_launcher.log")
+        )
+        runStopOpenVPNCommand(
+            logURL: logsDirectoryURL.appendingPathComponent("swift_app_launcher.log"),
+            nextCountryCode: nextCountryCode,
+            nextCountryName: nextCountryName,
+            suppressAlert: suppressAlert
+        )
     }
 
     func checkIPv4() {
-        let process = Process()
-        let outputPipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-        process.arguments = ["-4", "https://ifconfig.me"]
-        process.standardOutput = outputPipe
-        process.standardError = Pipe()
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                try process.run()
-                process.waitUntilExit()
-                let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
-                let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                Task { @MainActor in
-                    if process.terminationStatus == 0, !text.isEmpty {
-                        self.lastIPv4 = text
-                        self.statusMessage = "IPv4 checked."
-                    } else {
-                        self.statusMessage = "IPv4 check failed."
-                    }
-                }
-            } catch {
-                Task { @MainActor in
-                    self.statusMessage = "curl failed: \(error.localizedDescription)"
-                }
+        fetchCurrentIPv4 { [weak self] ip in
+            guard let self else { return }
+            if let ip {
+                self.currentIPv4 = ip
+                self.statusMessage = self.statusMessage == "Idle" ? "Idle" : self.statusMessage
             }
+        } onFailure: { [weak self] in
+            self?.statusMessage = "Failed"
         }
     }
 
@@ -180,7 +198,21 @@ final class AppState: ObservableObject {
         NSWorkspace.shared.open(target)
     }
 
-    func findOpenVPNBinary() -> URL? {
+    func setPreferTCP443(_ enabled: Bool) {
+        preferTCP443 = enabled
+        if enabled {
+            preferUDP = false
+        }
+    }
+
+    func setPreferUDP(_ enabled: Bool) {
+        preferUDP = enabled
+        if enabled {
+            preferTCP443 = false
+        }
+    }
+
+    private func findOpenVPNBinary() -> URL? {
         let candidates = [
             bundledResourcesURL?.appendingPathComponent("openvpn/openvpn"),
             URL(fileURLWithPath: "/opt/homebrew/sbin/openvpn"),
@@ -203,8 +235,13 @@ final class AppState: ObservableObject {
             let stderrPipe = Pipe()
 
             process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = buildDryRunArguments(scriptURL: scriptURL, countryCode: countryCode)
-            process.environment = buildEnvironment()
+            process.arguments = buildPythonArguments(
+                scriptURL: scriptURL,
+                countryCode: countryCode,
+                includeConnect: false,
+                outputBaseDir: nil
+            )
+            process.environment = buildEnvironment(outputBaseDir: repoRootURL.path)
             process.standardOutput = stdoutPipe
             process.standardError = stderrPipe
 
@@ -246,18 +283,38 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func buildDryRunArguments(scriptURL: URL, countryCode: String) -> [String] {
+    private func buildPythonArguments(
+        scriptURL: URL,
+        countryCode: String,
+        includeConnect: Bool,
+        outputBaseDir: String?
+    ) -> [String] {
         var arguments = [
             "python3",
             scriptURL.path,
             "--country",
             countryCode,
             "--top",
-            "3",
+            String(topCandidates),
         ]
+
+        if includeConnect {
+            arguments.append("--connect")
+        }
+
+        if preferTCP443 {
+            arguments.append("--prefer-tcp-443")
+        }
+        if preferUDP {
+            arguments.append("--prefer-udp")
+        }
 
         if let openvpnURL = findOpenVPNBinary() {
             arguments.append(contentsOf: ["--openvpn-path", openvpnURL.path])
+        }
+
+        if let outputBaseDir {
+            arguments.append(contentsOf: ["--output-base-dir", outputBaseDir])
         }
 
         return arguments
@@ -266,20 +323,13 @@ final class AppState: ObservableObject {
     private func buildRealConnectShellCommand(scriptURL: URL, countryCode: String) -> String {
         let openvpnPath = findOpenVPNBinary()?.path ?? "/opt/homebrew/sbin/openvpn"
         let logPath = currentLogFileURL?.path ?? logsDirectoryURL.appendingPathComponent("swift-app.log").path
-        let arguments = [
-            "python3",
-            scriptURL.path,
-            "--country",
-            countryCode,
-            "--top",
-            "3",
-            "--connect",
-            "--openvpn-path",
-            openvpnPath,
-            "--output-base-dir",
-            runtimeBaseURL.path,
-        ]
-        let command = arguments.map(shellQuote).joined(separator: " ")
+        let command = buildPythonArguments(
+            scriptURL: scriptURL,
+            countryCode: countryCode,
+            includeConnect: true,
+            outputBaseDir: runtimeBaseURL.path
+        ).map(shellQuote).joined(separator: " ")
+
         return "cd \(shellQuote(repoRootURL.path)) && VPNGATE_OUTPUT_BASE_DIR=\(shellQuote(runtimeBaseURL.path)) VPNGATE_OPENVPN_PATH=\(shellQuote(openvpnPath)) PYTHONUNBUFFERED=1 \(command) >> \(shellQuote(logPath)) 2>&1"
     }
 
@@ -288,7 +338,12 @@ final class AppState: ObservableObject {
         return "do shell script \(appleScriptStringLiteral(shellCommand)) with administrator privileges"
     }
 
-    private func runStopOpenVPNCommand(logURL: URL) {
+    private func runStopOpenVPNCommand(
+        logURL: URL,
+        nextCountryCode: String?,
+        nextCountryName: String?,
+        suppressAlert: Bool
+    ) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = [
@@ -305,10 +360,10 @@ final class AppState: ObservableObject {
                 Task { @MainActor in
                     if process.terminationStatus == 0 {
                         self.appendText("Stop command finished\n", to: logURL)
-                        self.statusMessage = "Disconnected"
-                        self.showAlert(
-                            title: "Disconnected",
-                            message: "Stop command sent"
+                        self.finalizeDisconnect(
+                            nextCountryCode: nextCountryCode,
+                            nextCountryName: nextCountryName,
+                            suppressAlert: suppressAlert
                         )
                     } else {
                         self.appendText("Stop command failed\n", to: logURL)
@@ -332,10 +387,47 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func buildEnvironment() -> [String: String] {
+    private func finalizeDisconnect(
+        nextCountryCode: String?,
+        nextCountryName: String?,
+        suppressAlert: Bool
+    ) {
+        fetchCurrentIPv4 { [weak self] ip in
+            guard let self else { return }
+            if let ip {
+                self.currentIPv4 = ip
+            }
+            self.connectedCountryCode = nil
+            self.connectedCountryName = nil
+            self.pendingCountryCode = nil
+            self.pendingCountryName = nil
+            self.didNotifyConnected = false
+            self.statusMessage = "Disconnected"
+
+            if !suppressAlert {
+                self.showAlert(title: "Disconnected", message: "Stop command sent")
+            }
+
+            if let nextCountryCode, let nextCountryName {
+                self.connect(countryCode: nextCountryCode, countryName: nextCountryName)
+            }
+        } onFailure: { [weak self] in
+            self?.connectedCountryCode = nil
+            self?.connectedCountryName = nil
+            self?.statusMessage = "Disconnected"
+            if !suppressAlert {
+                self?.showAlert(title: "Disconnected", message: "Stop command sent")
+            }
+            if let self, let nextCountryCode, let nextCountryName {
+                self.connect(countryCode: nextCountryCode, countryName: nextCountryName)
+            }
+        }
+    }
+
+    private func buildEnvironment(outputBaseDir: String) -> [String: String] {
         var environment = ProcessInfo.processInfo.environment
         environment["PYTHONUNBUFFERED"] = "1"
-        environment["VPNGATE_OUTPUT_BASE_DIR"] = repoRootURL.path
+        environment["VPNGATE_OUTPUT_BASE_DIR"] = outputBaseDir
         if let openvpnURL = findOpenVPNBinary() {
             environment["VPNGATE_OPENVPN_PATH"] = openvpnURL.path
         }
@@ -365,17 +457,128 @@ final class AppState: ObservableObject {
             }
             let text = String(decoding: data, as: UTF8.self)
             Task { @MainActor in
-                self?.appendToCurrentLog(text)
-                self?.appendRecentOutput(text)
+                guard let self else { return }
+                if let logURL = self.currentLogFileURL {
+                    self.appendText(text, to: logURL)
+                }
+                self.detectStatusSignals(in: text)
             }
         }
     }
 
-    private func appendRecentOutput(_ text: String) {
-        recentOutput += text
-        let lines = recentOutput.split(separator: "\n", omittingEmptySubsequences: false)
-        recentOutput = lines.suffix(12).joined(separator: "\n")
-        detectStatusSignals(in: text)
+    private func startConnectionMonitor() {
+        stopConnectionMonitor()
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 1, repeating: 2)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            Task { @MainActor in
+                self.pollConnectionState()
+            }
+        }
+        monitorTimer = timer
+        timer.resume()
+    }
+
+    private func stopConnectionMonitor() {
+        monitorTimer?.cancel()
+        monitorTimer = nil
+        isCheckingIPv4 = false
+    }
+
+    private func pollConnectionState() {
+        if let logURL = currentLogFileURL,
+           let text = try? String(contentsOf: logURL, encoding: .utf8) {
+            detectStatusSignals(in: text)
+        }
+
+        guard pendingCountryCode != nil, !isCheckingIPv4 else {
+            return
+        }
+        isCheckingIPv4 = true
+        fetchCurrentIPv4 { [weak self] ip in
+            guard let self else { return }
+            self.isCheckingIPv4 = false
+            guard let ip else { return }
+            let previous = self.currentIPv4
+            self.currentIPv4 = ip
+            if self.statusMessage.hasPrefix("Connecting"),
+               let baseline = self.baselineIPv4,
+               ip != baseline,
+               ip != previous {
+                self.markConnected()
+            }
+        } onFailure: { [weak self] in
+            self?.isCheckingIPv4 = false
+        }
+    }
+
+    private func fetchCurrentIPv4(
+        onSuccess: @escaping @MainActor (String?) -> Void,
+        onFailure: @escaping @MainActor () -> Void
+    ) {
+        let process = Process()
+        let outputPipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+        process.arguments = ["-4", "https://ifconfig.me"]
+        process.standardOutput = outputPipe
+        process.standardError = Pipe()
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try process.run()
+                process.waitUntilExit()
+                let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
+                let text = String(decoding: data, as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                Task { @MainActor in
+                    if process.terminationStatus == 0, !text.isEmpty {
+                        onSuccess(text)
+                    } else {
+                        onFailure()
+                    }
+                }
+            } catch {
+                Task { @MainActor in
+                    onFailure()
+                }
+            }
+        }
+    }
+
+    private func detectStatusSignals(in text: String) {
+        if text.contains("Initialization Sequence Completed") {
+            markConnected()
+            return
+        }
+
+        if text.contains("SIGTERM received") {
+            statusMessage = "Disconnected"
+            return
+        }
+
+        if text.localizedCaseInsensitiveContains("error")
+            || text.localizedCaseInsensitiveContains("failed") {
+            statusMessage = "Failed"
+        }
+    }
+
+    private func markConnected() {
+        guard let countryCode = pendingCountryCode, let countryName = pendingCountryName else {
+            return
+        }
+        connectedCountryCode = countryCode
+        connectedCountryName = countryName
+        statusMessage = "Connected to \(countryName)"
+        pendingCountryName = nil
+        pendingCountryCode = nil
+        if !didNotifyConnected {
+            didNotifyConnected = true
+            showAlert(
+                title: "Connected",
+                message: "Connected. Check IPv4 with curl -4 if needed."
+            )
+        }
     }
 
     private func handleProcessTermination(_ process: Process) {
@@ -385,10 +588,8 @@ final class AppState: ObservableObject {
         if process.terminationReason == .exit, process.terminationStatus == 0 {
             if dryRun {
                 statusMessage = "Idle"
-            } else {
-                if statusMessage != "Connected" && statusMessage != "Disconnected" {
-                    statusMessage = "Idle"
-                }
+            } else if statusMessage != "Connected", statusMessage != "Disconnected" {
+                statusMessage = "Idle"
             }
         } else if process.terminationReason == .uncaughtSignal {
             statusMessage = "Disconnected"
@@ -407,13 +608,6 @@ final class AppState: ObservableObject {
         )
     }
 
-    private func appendToCurrentLog(_ text: String) {
-        guard let logURL = currentLogFileURL else {
-            return
-        }
-        appendText(text, to: logURL)
-    }
-
     private func appendText(_ text: String, to logURL: URL) {
         let data = Data(text.utf8)
         if FileManager.default.fileExists(atPath: logURL.path) {
@@ -426,35 +620,6 @@ final class AppState: ObservableObject {
             return
         }
         try? data.write(to: logURL)
-    }
-
-    private func showAlert(title: String, message: String) {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
-        alert.alertStyle = .informational
-        alert.runModal()
-    }
-
-    private func detectStatusSignals(in text: String) {
-        if text.contains("Initialization Sequence Completed") {
-            statusMessage = "Connected"
-            showAlert(
-                title: "Connected",
-                message: "Connected. Check IPv4 with curl -4 if needed."
-            )
-            return
-        }
-
-        if text.contains("SIGTERM received") {
-            statusMessage = "Disconnected"
-            return
-        }
-
-        if text.localizedCaseInsensitiveContains("error")
-            || text.localizedCaseInsensitiveContains("failed") {
-            statusMessage = "Failed"
-        }
     }
 
     private func latestLog(in directory: URL) -> URL? {
@@ -474,6 +639,14 @@ final class AppState: ObservableObject {
                 return lhs > rhs
             }
             .first
+    }
+
+    private func showAlert(title: String, message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = .informational
+        alert.runModal()
     }
 
     private func shellQuote(_ text: String) -> String {

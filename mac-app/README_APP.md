@@ -36,18 +36,22 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 
 ## メニュー項目
 
-- `Connect Japan`
-- `Connect United States`
-- `Disconnect`
+- `Status: ...`
+- `Current IPv4: ...`
+- `Japan — Connect`
+- `United States — Connect`
+- `Korea — Connect`
+- 他の初期国リスト
 - `Check IPv4`
 - `Open Latest Log`
 - `Open Logs Folder`
-- `Dry Run Mode`
+- `Settings...`
 - `Quit`
 
-`Connect Japan` / `Connect United States` にはチェックマークを付けません。  
+国リストから接続する方式に変更しています。  
+接続中の国だけにチェックマークが付き、その国の行は `Disconnect` として動作します。  
 接続状態はメニュー先頭の `Status:` 行で確認します。  
-`Dry Run Mode` だけはチェックマークで ON/OFF を示します。
+`Dry Run Mode` だけは `Settings...` 内でチェックマーク付き ON/OFF を示します。
 
 ## Python エンジン連携
 
@@ -58,6 +62,7 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - real-connect では macOS の管理者パスワード入力が必要です。
 - real-connect 時は `/tmp/vpngate-oneclick-runtime` を出力先として使います。
 - 理由は、管理者権限で起動した OpenVPN が `Documents` 配下の `.ovpn` を読めない場合があるためです。
+- `Settings...` では今後、候補数や国リスト構成を変更できるようにする予定です。
 
 想定コマンド:
 
@@ -111,3 +116,12 @@ python3 vpngate_connect.py --country JP --top 3 --connect --openvpn-path /opt/ho
 - `Initialization Sequence Completed` を検出して UI 上で接続済み表示に切り替える
 - `osascript` ではなく、対象プロセスだけを管理できる privileged helper tool ベースに移行する
 - 正式配布向けに署名、公証、DMG 化を組み込む
+- `AppIcon.icns` を追加し、正式なアプリアイコンに差し替える
+
+## アイコン案メモ
+
+- 紫系の円形ゲート
+- `VPN` の文字を中心に置く抽象アイコン
+- ネットワーク線とゲート状の抽象形
+- 地球を連想させる円弧と接続線
+- 筑波大学を想起させる紫系配色を使うが、公式ロゴや校章とは異なる独自デザイン
