@@ -7,6 +7,7 @@ struct ConnectionMonitorContext: Sendable {
     let openvpnLogPath: String
     let pidPath: String
     let launcherLogPath: String
+    let topCandidates: Int
     let pollIntervalSeconds: UInt64
 }
 
@@ -77,11 +78,25 @@ final class VPNConnectionMonitor {
             return .connected(ip: currentIPv4)
         }
 
+        if logText.localizedCaseInsensitiveContains("no server")
+            || logText.localizedCaseInsensitiveContains("見つかりませんでした") {
+            return .failed(message: "Failed: no OpenVPN server available for \(context.countryName)")
+        }
+
+        if logText.localizedCaseInsensitiveContains("all ")
+            && logText.localizedCaseInsensitiveContains(" candidates failed") {
+            return .failed(
+                message: "Failed: all \(context.topCandidates) \(context.countryName) candidates failed. Try Refresh Server List or increase Top Candidates."
+            )
+        }
+
         if logText.localizedCaseInsensitiveContains("options error")
             || logText.localizedCaseInsensitiveContains("authentication failed")
             || logText.localizedCaseInsensitiveContains("tls error")
             || logText.localizedCaseInsensitiveContains("failed") {
-            return .failed(message: "Open Latest Log for details.")
+            return .failed(
+                message: "Failed: all \(context.topCandidates) \(context.countryName) candidates failed. Try Refresh Server List or increase Top Candidates."
+            )
         }
 
         if !pidExists && pollCount > 1 {

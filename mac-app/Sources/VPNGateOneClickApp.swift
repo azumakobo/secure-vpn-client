@@ -27,11 +27,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menu: NSMenu?
     private var statusMenuItem: NSMenuItem?
     private var ipv4MenuItem: NSMenuItem?
+    private var refreshServersItem: NSMenuItem?
     private var countryMenuItems: [String: NSMenuItem] = [:]
     private var dryRunItem: NSMenuItem?
-    private var topCandidatesItem: NSMenuItem?
+    private var topCandidateChoiceItems: [Int: NSMenuItem] = [:]
     private var preferTCPItem: NSMenuItem?
     private var preferUDPItem: NSMenuItem?
+    private var showUnavailableItem: NSMenuItem?
 
     private let countries = [
         CountryOption(name: "Japan", code: "JP"),
@@ -57,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupStatusItem()
         bindState()
         applyMenuState()
+        appState.refreshServerList()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -90,6 +93,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ipv4Item.isEnabled = false
         menu.addItem(ipv4Item)
         ipv4MenuItem = ipv4Item
+
+        menu.addItem(.separator())
+
+        let refreshItem = NSMenuItem(
+            title: "Refresh Server List",
+            action: #selector(refreshServerList),
+            keyEquivalent: ""
+        )
+        refreshItem.target = self
+        refreshServersItem = refreshItem
+        menu.addItem(refreshItem)
 
         menu.addItem(.separator())
 
@@ -129,9 +143,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dryRunItem = dryRun
         menu.addItem(dryRun)
 
-        let topCandidates = NSMenuItem(title: "Top Candidates: \(appState.topCandidates)", action: nil, keyEquivalent: "")
-        topCandidates.isEnabled = false
-        topCandidatesItem = topCandidates
+        let topCandidates = NSMenuItem(title: "Top Candidates", action: nil, keyEquivalent: "")
+        topCandidates.submenu = buildTopCandidatesMenu()
         menu.addItem(topCandidates)
 
         let tcp = NSMenuItem(title: "Prefer TCP 443", action: #selector(togglePreferTCP443(_:)), keyEquivalent: "")
@@ -144,6 +157,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         preferUDPItem = udp
         menu.addItem(udp)
 
+        let showUnavailable = NSMenuItem(
+            title: "Show unavailable countries",
+            action: #selector(toggleShowUnavailableCountries(_:)),
+            keyEquivalent: ""
+        )
+        showUnavailable.target = self
+        showUnavailableItem = showUnavailable
+        menu.addItem(showUnavailable)
+
+        return menu
+    }
+
+    private func buildTopCandidatesMenu() -> NSMenu {
+        let menu = NSMenu()
+        for value in [3, 5, 10, 20] {
+            let item = NSMenuItem(
+                title: String(value),
+                action: #selector(selectTopCandidates(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = value
+            topCandidateChoiceItems[value] = item
+            menu.addItem(item)
+        }
         return menu
     }
 
@@ -176,21 +214,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.applyMenuState() }
             .store(in: &cancellables)
+        appState.$showUnavailableCountries
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyMenuState() }
+            .store(in: &cancellables)
+        appState.$countryAvailability
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyMenuState() }
+            .store(in: &cancellables)
     }
 
     private func applyMenuState() {
         statusMenuItem?.title = "Status: \(appState.statusMessage)"
         ipv4MenuItem?.title = "Current IPv4: \(appState.currentIPv4)"
         dryRunItem?.state = appState.dryRun ? .on : .off
-        topCandidatesItem?.title = "Top Candidates: \(appState.topCandidates)"
+        for (value, item) in topCandidateChoiceItems {
+            item.state = appState.topCandidates == value ? .on : .off
+        }
         preferTCPItem?.state = appState.preferTCP443 ? .on : .off
         preferUDPItem?.state = appState.preferUDP ? .on : .off
+        showUnavailableItem?.state = appState.showUnavailableCountries ? .on : .off
 
         for country in countries {
             guard let item = countryMenuItems[country.code] else { continue }
             let isConnected = appState.connectedCountryCode == country.code
-            item.title = isConnected ? "\(country.name) — Disconnect" : "\(country.name) — Connect"
+            let availability = appState.countryAvailability[country.code]
+            let countSuffix = availability.map { " (\($0.totalCount))" } ?? ""
+            if isConnected {
+                item.title = "\(country.name) — Disconnect\(countSuffix)"
+            } else if let availability, availability.totalCount == 0 {
+                item.title = "\(country.name) — No server"
+            } else if let availability {
+                item.title = "\(country.name) — Connect (\(availability.totalCount))"
+            } else {
+                item.title = "\(country.name) — Connect"
+            }
             item.state = isConnected ? .on : .off
+            let isUnavailable = availability?.totalCount == 0
+            item.isEnabled = isConnected || availability == nil || !isUnavailable
+            item.isHidden = !appState.showUnavailableCountries && isUnavailable && !isConnected
         }
         logMenuRebuilt()
     }
@@ -248,6 +310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func checkIPv4() { appState.checkIPv4() }
     @objc private func openLatestLog() { appState.openLatestLog() }
     @objc private func openLogsFolder() { appState.openLogsFolder() }
+    @objc private func refreshServerList() { appState.refreshServerList() }
 
     @objc
     private func toggleDryRunMode(_ sender: NSMenuItem) {
@@ -264,6 +327,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc
     private func togglePreferUDP(_ sender: NSMenuItem) {
         appState.setPreferUDP(!appState.preferUDP)
+        applyMenuState()
+    }
+
+    @objc
+    private func selectTopCandidates(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? Int else { return }
+        appState.setTopCandidates(value)
+        applyMenuState()
+    }
+
+    @objc
+    private func toggleShowUnavailableCountries(_ sender: NSMenuItem) {
+        appState.showUnavailableCountries.toggle()
         applyMenuState()
     }
 

@@ -52,6 +52,8 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 接続中の国だけにチェックマークが付き、その国の行は `Disconnect` として動作します。  
 接続状態はメニュー先頭の `Status:` 行で確認します。  
 `Dry Run Mode` だけは `Settings...` 内でチェックマーク付き ON/OFF を示します。
+`Refresh Server List` を押すと VPN Gate CSV を再取得し、各国の候補数を表示します。  
+候補数が 0 の国は `No server` と表示され、`Show unavailable countries` の設定に応じて表示または非表示にできます。
 
 ## Python エンジン連携
 
@@ -63,6 +65,7 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - real-connect 時は `/tmp/vpngate-oneclick-runtime` を出力先として使います。
 - 理由は、管理者権限で起動した OpenVPN が `Documents` 配下の `.ovpn` を読めない場合があるためです。
 - `Settings...` では今後、候補数や国リスト構成を変更できるようにする予定です。
+- `Top Candidates` は `3 / 5 / 10 / 20` から選べます。初期値は `10` です。
 - real-connect は `/tmp/vpngate-oneclick-runtime/run_openvpn.sh` から OpenVPN をバックグラウンド起動します。
 - PID は `/tmp/vpngate-oneclick-runtime/openvpn.pid` で管理します。
 - real-connect では MainActor 上で実行パスを先に解決し、バックグラウンド処理にはパス文字列だけを渡します。
@@ -106,6 +109,7 @@ python3 vpngate_connect.py --country JP --top 3 --connect --openvpn-path /opt/ho
 - IPv6 通信は VPN を通らず外へ出る可能性があります。
 - VPN 経由確認は `curl -4 https://ifconfig.me` を優先してください。
 - `osascript` 方式は開発初期の暫定実装で、正式配布向けの権限昇格設計ではありません。
+- VPN Gate は国によってサーバー数が大きく違います。Japan は比較的安定しやすい一方、US / KR などは時点によって候補が少ない場合があります。
 
 ## 制限
 
@@ -118,6 +122,7 @@ python3 vpngate_connect.py --country JP --top 3 --connect --openvpn-path /opt/ho
 - この方式では、他の OpenVPN 接続もまとめて止める可能性があります。
 - real-connect 時の接続プロセス監視は開発版の暫定実装で、`osascript` とログ監視の制限があります。
 - 接続確認は OpenVPN ログの `Initialization Sequence Completed` と `curl -4 https://ifconfig.me` の IPv4 変化の両方を見ます。
+- 接続失敗時は同じ国の候補を `Top Candidates` の範囲で順に再試行します。
 - Disconnect は原則 PID ファイルの対象だけを停止し、PID がない場合のみ fallback として `pkill openvpn` を使います。
 - 開発版ではアプリ終了後も OpenVPN プロセスが残る可能性があります。
 

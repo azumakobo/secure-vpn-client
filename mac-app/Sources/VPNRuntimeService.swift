@@ -24,39 +24,49 @@ struct VPNRuntimeService {
         try FileManager.default.createDirectory(at: logsURL, withIntermediateDirectories: true)
     }
 
-    func latestOVPNFile() throws -> URL {
-        let urls = try FileManager.default.contentsOfDirectory(
-            at: generatedURL,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        )
-        guard let latest = urls
-            .filter({ $0.pathExtension == "ovpn" })
-            .sorted(by: {
-                let lhs = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                let rhs = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                return lhs > rhs
-            })
-            .first else {
-            throw NSError(domain: "VPNGateOneClick", code: 1, userInfo: nil)
-        }
-        return latest
-    }
-
-    func makeRuntimeOpenVPNLogURL(countryCode: String) -> URL {
+    func makeRuntimeProcessLogURL(countryCode: String) -> URL {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd_HHmmss"
         let timestamp = formatter.string(from: Date())
-        return logsURL.appendingPathComponent("openvpn_\(countryCode)_\(timestamp).log")
+        return logsURL.appendingPathComponent("connect_\(countryCode)_\(timestamp).log")
     }
 
-    func writeRunScript(openvpnPath: String, configPath: String, logPath: String) throws {
+    func writePythonConnectRunScript(
+        scriptPath: String,
+        countryCode: String,
+        topCandidates: Int,
+        preferTCP443: Bool,
+        preferUDP: Bool,
+        openvpnPath: String,
+        outputBaseDir: String,
+        logPath: String
+    ) throws {
+        var commandParts = [
+            "python3",
+            Self.shellQuote(scriptPath),
+            "--country",
+            Self.shellQuote(countryCode),
+            "--top",
+            String(topCandidates),
+            "--connect",
+            "--openvpn-path",
+            Self.shellQuote(openvpnPath),
+            "--output-base-dir",
+            Self.shellQuote(outputBaseDir),
+        ]
+        if preferTCP443 {
+            commandParts.append("--prefer-tcp-443")
+        }
+        if preferUDP {
+            commandParts.append("--prefer-udp")
+        }
+        let command = commandParts.joined(separator: " ")
         let script = """
         #!/bin/zsh
         set -euo pipefail
         cd \(Self.shellQuote(baseURL.path))
         mkdir -p generated logs
-        \(Self.shellQuote(openvpnPath)) --config \(Self.shellQuote(configPath)) >> \(Self.shellQuote(logPath)) 2>&1 &
+        \(command) >> \(Self.shellQuote(logPath)) 2>&1 &
         echo $! > \(Self.shellQuote(pidURL.path))
         exit 0
         """

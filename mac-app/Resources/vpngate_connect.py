@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import urllib.error
@@ -20,6 +21,7 @@ from typing import Iterable, List, Optional, Sequence
 API_URL = "https://www.vpngate.net/api/iphone/"
 DEFAULT_TOP = 5
 REQUEST_TIMEOUT_SECONDS = 20
+_ACTIVE_OPENVPN_PROCESS: Optional[subprocess.Popen[str]] = None
 
 
 class VpnGateError(Exception):
@@ -53,6 +55,15 @@ class RankedServer:
     supports_tcp_443: bool
 
 
+@dataclass
+class CountryStats:
+    country_short: str
+    country_long: str
+    total_count: int
+    tcp443_count: int
+    udp_count: int
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -65,6 +76,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--list-countries",
         action="store_true",
         help="利用可能な国コード一覧を表示する",
+    )
+    parser.add_argument(
+        "--list-country-stats",
+        action="store_true",
+        help="国ごとの候補数を表示する",
     )
     parser.add_argument(
         "--top",
@@ -259,9 +275,7 @@ def rank_servers(
                 record.host_name,
             )
             continue
-        lower_text = config_text.lower()
-        supports_tcp_443 = "proto tcp" in lower_text and "remote " in lower_text and " 443" in lower_text
-        supports_udp = "proto udp" in lower_text
+        supports_tcp_443, supports_udp = detect_transport_support(config_text)
         ranked.append(
             RankedServer(
                 record=record,
@@ -301,6 +315,40 @@ def list_countries(records: Sequence[ServerRecord]) -> List[tuple[str, str]]:
         if record.country_short and record.country_long:
             mapping[record.country_short] = record.country_long
     return sorted(mapping.items())
+
+
+def list_country_stats(records: Sequence[ServerRecord]) -> List[CountryStats]:
+    mapping: dict[str, CountryStats] = {}
+    for record in records:
+        if not record.country_short or not record.country_long:
+            continue
+        config_text = decode_openvpn_config(record.openvpn_config_b64)
+        supports_tcp_443, supports_udp = detect_transport_support(config_text)
+        stats = mapping.get(record.country_short)
+        if stats is None:
+            stats = CountryStats(
+                country_short=record.country_short,
+                country_long=record.country_long,
+                total_count=0,
+                tcp443_count=0,
+                udp_count=0,
+            )
+            mapping[record.country_short] = stats
+        stats.total_count += 1
+        if supports_tcp_443:
+            stats.tcp443_count += 1
+        if supports_udp:
+            stats.udp_count += 1
+    return sorted(mapping.values(), key=lambda item: item.country_short)
+
+
+def detect_transport_support(config_text: str) -> tuple[bool, bool]:
+    lower_text = config_text.lower()
+    supports_tcp_443 = (
+        "proto tcp" in lower_text and "remote " in lower_text and " 443" in lower_text
+    )
+    supports_udp = "proto udp" in lower_text
+    return supports_tcp_443, supports_udp
 
 
 def sanitize_filename(text: str) -> str:
@@ -401,15 +449,32 @@ def validate_config_file_access(config_path: Path) -> None:
     )
 
 
-def connect_openvpn(config_path: Path, openvpn_path_arg: Optional[str]) -> int:
+def connect_openvpn(config_path: Path, openvpn_path_arg: Optional[str]) -> tuple[int, str]:
+    global _ACTIVE_OPENVPN_PROCESS
     openvpn_path = resolve_openvpn_path(openvpn_path_arg)
     validate_config_file_access(config_path)
     logging.info("Launching openvpn with config=%s", config_path)
-    process = subprocess.run(
+    process = subprocess.Popen(
         [openvpn_path, "--config", str(config_path)],
-        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
     )
-    return process.returncode
+    _ACTIVE_OPENVPN_PROCESS = process
+    output_lines: list[str] = []
+    assert process.stdout is not None
+    try:
+        for line in process.stdout:
+            sys.stdout.write(line)
+            output_lines.append(line)
+            if len(output_lines) > 200:
+                output_lines = output_lines[-200:]
+        return_code = process.wait()
+    finally:
+        _ACTIVE_OPENVPN_PROCESS = None
+    reason = summarize_openvpn_failure("".join(output_lines), return_code)
+    return return_code, reason
 
 
 def connect_with_failover(
@@ -420,27 +485,63 @@ def connect_with_failover(
 ) -> tuple[Path, int]:
     last_error: Optional[VpnGateError] = None
     initial_host = initial_config[0].record.host_name if initial_config else None
-    for candidate in candidates:
+    selected_candidates = list(candidates)
+    for index, candidate in enumerate(selected_candidates, start=1):
         if initial_config and candidate.record.host_name == initial_host:
             config_path = initial_config[1]
         else:
             config_path = save_ovpn(candidate, generated_dir)
         try:
-            return_code = connect_openvpn(config_path, openvpn_path_arg)
+            return_code, failure_reason = connect_openvpn(config_path, openvpn_path_arg)
         except VpnGateError as exc:
             last_error = exc
-            logging.warning("OpenVPN launch failed for host=%s", candidate.record.host_name)
+            logging.warning(
+                "candidate %s failed: %s (host=%s)",
+                index,
+                exc,
+                candidate.record.host_name,
+            )
             continue
         if return_code == 0:
             return config_path, return_code
         logging.warning(
-            "OpenVPN exited with non-zero code=%s for host=%s",
-            return_code,
+            "candidate %s failed: %s (host=%s)",
+            index,
+            failure_reason,
             candidate.record.host_name,
         )
     if last_error:
         raise last_error
-    raise VpnGateError("接続に失敗しました。別候補へ切り替えて再試行してください。")
+    country_name = selected_candidates[0].record.country_long if selected_candidates else "unknown"
+    raise VpnGateError(
+        f"all {len(selected_candidates)} {country_name} candidates failed. "
+        "Try Refresh Server List or increase Top Candidates."
+    )
+
+
+def summarize_openvpn_failure(output_text: str, return_code: int) -> str:
+    lower_text = output_text.lower()
+    if "tls error" in lower_text:
+        return "TLS error"
+    if "auth_failed" in lower_text or "authentication failed" in lower_text:
+        return "authentication failed"
+    if "timeout" in lower_text or "inactivity timeout" in lower_text:
+        return "timeout"
+    if "options error" in lower_text:
+        return "options error"
+    return f"OpenVPN exited code={return_code}"
+
+
+def handle_termination_signal(signum: int, _frame: object) -> None:
+    global _ACTIVE_OPENVPN_PROCESS
+    logging.warning("Received signal=%s", signum)
+    if _ACTIVE_OPENVPN_PROCESS and _ACTIVE_OPENVPN_PROCESS.poll() is None:
+        _ACTIVE_OPENVPN_PROCESS.terminate()
+        try:
+            _ACTIVE_OPENVPN_PROCESS.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            _ACTIVE_OPENVPN_PROCESS.kill()
+    raise SystemExit(128 + signum)
 
 
 def validate_args(args: argparse.Namespace) -> None:
@@ -448,10 +549,12 @@ def validate_args(args: argparse.Namespace) -> None:
         raise VpnGateError("--prefer-tcp-443 と --prefer-udp は同時指定できません。")
     if args.top <= 0:
         raise VpnGateError("--top には 1 以上の整数を指定してください。")
-    if not args.list_countries and not args.country:
-        raise VpnGateError("--country か --list-countries のどちらかを指定してください。")
+    if not args.list_countries and not args.list_country_stats and not args.country:
+        raise VpnGateError("--country か --list-countries か --list-country-stats のいずれかを指定してください。")
     if args.connect and args.list_countries:
         raise VpnGateError("--list-countries と --connect は同時指定できません。")
+    if args.connect and args.list_country_stats:
+        raise VpnGateError("--list-country-stats と --connect は同時指定できません。")
 
 
 def main() -> int:
@@ -459,6 +562,8 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
+        signal.signal(signal.SIGTERM, handle_termination_signal)
+        signal.signal(signal.SIGINT, handle_termination_signal)
         validate_args(args)
         base_dir = resolve_base_dir(Path(__file__), args.output_base_dir)
         generated_dir, logs_dir = ensure_directories(base_dir)
@@ -470,6 +575,15 @@ def main() -> int:
         if args.list_countries:
             for code, name in list_countries(records):
                 print(f"{code}\t{name}")
+            print(f"\nログ: {log_path}")
+            return 0
+
+        if args.list_country_stats:
+            for item in list_country_stats(records):
+                print(
+                    f"{item.country_short}\t{item.country_long}\t"
+                    f"{item.total_count}\t{item.tcp443_count}\t{item.udp_count}"
+                )
             print(f"\nログ: {log_path}")
             return 0
 

@@ -16,17 +16,27 @@ struct RealConnectContext: Sendable {
     let launcherLogPath: String
 }
 
+struct CountryAvailability: Equatable {
+    let countryCode: String
+    let countryName: String
+    let totalCount: Int
+    let tcp443Count: Int
+    let udpCount: Int
+}
+
 @MainActor
 final class AppState: ObservableObject {
     @Published var statusMessage = "Idle"
     @Published var currentIPv4 = "Unknown"
     @Published var isProcessRunning = false
     @Published var dryRun = true
-    @Published var topCandidates = 3
+    @Published var topCandidates = 10
     @Published var preferTCP443 = false
     @Published var preferUDP = false
+    @Published var showUnavailableCountries = true
     @Published var connectedCountryCode: String?
     @Published var connectedCountryName: String?
+    @Published var countryAvailability: [String: CountryAvailability] = [:]
 
     private var currentProcess: Process?
     private var currentLogFileURL: URL?
@@ -211,6 +221,63 @@ final class AppState: ObservableObject {
         }
     }
 
+    func setTopCandidates(_ value: Int) {
+        topCandidates = value
+    }
+
+    func refreshServerList() {
+        guard let scriptURL = bundledPythonScriptURL else {
+            updateStatus("Failed")
+            showAlert(title: "Refresh Failed", message: "Bundled Python script is missing.")
+            return
+        }
+        let preservedStatus = statusMessage
+        updateStatus("Refreshing server list...")
+        let process = Process()
+        let outputPipe = Pipe()
+        let errorPipe = Pipe()
+        process.currentDirectoryURL = repoRootURL
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["python3", scriptURL.path, "--list-country-stats"]
+        process.environment = buildEnvironment(outputBaseDir: repoRootURL.path)
+        process.standardOutput = outputPipe
+        process.standardError = errorPipe
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try process.run()
+                process.waitUntilExit()
+                let stdout = String(
+                    decoding: outputPipe.fileHandleForReading.readDataToEndOfFile(),
+                    as: UTF8.self
+                )
+                let stderr = String(
+                    decoding: errorPipe.fileHandleForReading.readDataToEndOfFile(),
+                    as: UTF8.self
+                )
+                Task { @MainActor in
+                    if process.terminationStatus == 0 {
+                        self.countryAvailability = self.parseCountryStats(stdout)
+                        self.updateStatus(preservedStatus == "Refreshing server list..." ? "Idle" : preservedStatus)
+                    } else {
+                        self.appendText(stderr, to: self.launcherLogURL)
+                        self.updateStatus("Failed")
+                        self.showAlert(
+                            title: "Refresh Failed",
+                            message: "Could not refresh server list from VPN Gate."
+                        )
+                    }
+                }
+            } catch {
+                Task { @MainActor in
+                    self.appendText("Error if any: \(error.localizedDescription)\n", to: self.launcherLogURL)
+                    self.updateStatus("Failed")
+                    self.showAlert(title: "Refresh Failed", message: "Could not refresh server list.")
+                }
+            }
+        }
+    }
+
     private func ensureLogsDirectory() {
         try? FileManager.default.createDirectory(
             at: logsDirectoryURL,
@@ -291,12 +358,15 @@ final class AppState: ObservableObject {
             do {
                 VPNRuntimeService.appendText("Background real connect started\n", toPath: context.launcherLogPath)
                 try self.runtimeService.prepareRuntimeDirectories()
-                try AppState.generateRuntimeOVPN(context: context)
-                let ovpnURL = try self.runtimeService.latestOVPNFile()
-                let runtimeLogURL = self.runtimeService.makeRuntimeOpenVPNLogURL(countryCode: countryCode)
-                try self.runtimeService.writeRunScript(
+                let runtimeLogURL = self.runtimeService.makeRuntimeProcessLogURL(countryCode: countryCode)
+                try self.runtimeService.writePythonConnectRunScript(
+                    scriptPath: context.scriptPath,
+                    countryCode: countryCode,
+                    topCandidates: context.topCandidates,
+                    preferTCP443: context.preferTCP443,
+                    preferUDP: context.preferUDP,
                     openvpnPath: context.openvpnPath,
-                    configPath: ovpnURL.path,
+                    outputBaseDir: context.runtimeBasePath,
                     logPath: runtimeLogURL.path
                 )
                 VPNRuntimeService.appendText("Runtime script written\n", toPath: context.launcherLogPath)
@@ -400,6 +470,7 @@ final class AppState: ObservableObject {
             openvpnLogPath: openvpnLogPath,
             pidPath: runtimeService.pidURL.path,
             launcherLogPath: launcherLogURL.path,
+            topCandidates: topCandidates,
             pollIntervalSeconds: 2
         )
         appendText("monitor context created\n", to: launcherLogURL)
@@ -681,5 +752,26 @@ final class AppState: ObservableObject {
         appendText("Status update requested: \(newStatus)\n", to: launcherLogURL)
         statusMessage = newStatus
         appendText("Status update applied: \(newStatus)\n", to: launcherLogURL)
+    }
+
+    private func parseCountryStats(_ output: String) -> [String: CountryAvailability] {
+        var mapping: [String: CountryAvailability] = [:]
+        for rawLine in output.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("ログ:") {
+                continue
+            }
+            let fields = line.split(separator: "\t").map(String.init)
+            guard fields.count >= 5 else { continue }
+            let item = CountryAvailability(
+                countryCode: fields[0],
+                countryName: fields[1],
+                totalCount: Int(fields[2]) ?? 0,
+                tcp443Count: Int(fields[3]) ?? 0,
+                udpCount: Int(fields[4]) ?? 0
+            )
+            mapping[item.countryCode] = item
+        }
+        return mapping
     }
 }
