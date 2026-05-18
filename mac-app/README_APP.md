@@ -65,6 +65,8 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - `Settings...` では今後、候補数や国リスト構成を変更できるようにする予定です。
 - real-connect は `/tmp/vpngate-oneclick-runtime/run_openvpn.sh` から OpenVPN をバックグラウンド起動します。
 - PID は `/tmp/vpngate-oneclick-runtime/openvpn.pid` で管理します。
+- real-connect では MainActor 上で実行パスを先に解決し、バックグラウンド処理にはパス文字列だけを渡します。
+- これは Swift Concurrency の actor isolation 違反を避けるためです。
 
 想定コマンド:
 
