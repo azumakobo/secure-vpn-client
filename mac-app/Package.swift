@@ -16,7 +16,7 @@ let package = Package(
         .executableTarget(
             name: "VPNGateOneClick",
             path: ".",
-            exclude: ["README_APP.md"],
+            exclude: ["README_APP.md", "Info.plist", "build_app.sh", "VPNGateOneClick.app"],
             sources: ["Sources"],
             resources: [
                 .copy("Resources")

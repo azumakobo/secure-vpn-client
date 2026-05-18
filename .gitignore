@@ -6,3 +6,4 @@ generated/*.ovpn
 logs/*.log
 mac-app/.build/
 mac-app/.swiftpm/
+mac-app/VPNGateOneClick.app/

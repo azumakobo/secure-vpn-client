@@ -27,7 +27,20 @@ final class AppState: ObservableObject {
     }
 
     private var bundledResourcesURL: URL? {
-        Bundle.module.resourceURL?.appendingPathComponent("Resources", isDirectory: true)
+        let candidates = [
+            Bundle.main.resourceURL?.appendingPathComponent("Resources", isDirectory: true),
+            Bundle.main.resourceURL,
+            Bundle.module.resourceURL?.appendingPathComponent("Resources", isDirectory: true),
+            Bundle.module.resourceURL,
+        ]
+
+        for candidate in candidates.compactMap({ $0 }) {
+            let scriptURL = candidate.appendingPathComponent("vpngate_connect.py")
+            if FileManager.default.fileExists(atPath: scriptURL.path) {
+                return candidate
+            }
+        }
+        return nil
     }
 
     private var bundledPythonScriptURL: URL? {
