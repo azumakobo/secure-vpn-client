@@ -9,15 +9,10 @@ struct RealConnectContext: Sendable {
     let repoRootPath: String
     let runtimeBasePath: String
     let runtimeGeneratedPath: String
-    let runtimeLogsPath: String
     let openvpnPath: String
-    let preConnectIPv4: String?
     let topCandidates: Int
     let preferTCP443: Bool
     let preferUDP: Bool
-    let logPath: String
-    let pidPath: String
-    let runScriptPath: String
     let launcherLogPath: String
 }
 
@@ -39,11 +34,12 @@ final class AppState: ObservableObject {
     private var baselineIPv4: String?
     private var pendingCountryCode: String?
     private var pendingCountryName: String?
-    private var monitorTimer: DispatchSourceTimer?
     private var didNotifyConnected = false
-    private var isCheckingIPv4 = false
+    private var monitorConsumerTask: Task<Void, Never>?
 
     private let sourceFileURL = URL(fileURLWithPath: #filePath)
+    private let runtimeService = VPNRuntimeService()
+    private let connectionMonitor = VPNConnectionMonitor()
 
     private var repoRootURL: URL {
         sourceFileURL
@@ -54,26 +50,6 @@ final class AppState: ObservableObject {
 
     private var logsDirectoryURL: URL {
         repoRootURL.appendingPathComponent("logs", isDirectory: true)
-    }
-
-    private var runtimeBaseURL: URL {
-        URL(fileURLWithPath: "/tmp/vpngate-oneclick-runtime", isDirectory: true)
-    }
-
-    private var runtimeGeneratedURL: URL {
-        runtimeBaseURL.appendingPathComponent("generated", isDirectory: true)
-    }
-
-    private var runtimeLogsURL: URL {
-        runtimeBaseURL.appendingPathComponent("logs", isDirectory: true)
-    }
-
-    private var runtimeScriptURL: URL {
-        runtimeBaseURL.appendingPathComponent("run_openvpn.sh")
-    }
-
-    private var runtimePIDURL: URL {
-        runtimeBaseURL.appendingPathComponent("openvpn.pid")
     }
 
     private var launcherLogURL: URL {
@@ -118,7 +94,7 @@ final class AppState: ObservableObject {
     func connect(countryCode: String, countryName: String) {
         appendText("Connect action received country=\(countryCode)\n", to: launcherLogURL)
 
-        guard currentProcess == nil else {
+        guard !isProcessRunning else {
             updateStatus("Failed")
             showAlert(title: "Connection failed", message: "A process is already running.")
             return
@@ -138,7 +114,7 @@ final class AppState: ObservableObject {
         baselineIPv4 = currentIPv4 == "Unknown" ? nil : currentIPv4
 
         if dryRun {
-            startDryRun(scriptURL: scriptURL, countryCode: countryCode, countryName: countryName)
+            startDryRun(scriptURL: scriptURL, countryCode: countryCode)
             return
         }
 
@@ -154,9 +130,6 @@ final class AppState: ObservableObject {
         appendText("Disconnect clicked\n", to: launcherLogURL)
         updateStatus("Disconnecting...")
 
-        let pidPath = runtimePIDURL.path
-        let launcherLogPath = launcherLogURL.path
-
         if let process = currentProcess {
             process.terminate()
             currentProcess = nil
@@ -164,43 +137,41 @@ final class AppState: ObservableObject {
         isProcessRunning = false
         stopConnectionMonitor()
 
-        if FileManager.default.fileExists(atPath: pidPath) {
+        let launcherLogPath = launcherLogURL.path
+        let shellCommand = runtimeService.disconnectCommand()
+        let usingPIDFile = FileManager.default.fileExists(atPath: runtimeService.pidURL.path)
+
+        if usingPIDFile {
             appendText("Attempting to stop openvpn by pid file\n", to: launcherLogURL)
-            AppState.runAdminShellCommand(
-                shellCommand: "if [ -f \(AppState.shellQuote(pidPath)) ]; then kill $(cat \(AppState.shellQuote(pidPath))) && rm -f \(AppState.shellQuote(pidPath)); fi",
-                launcherLogPath: launcherLogPath,
-                successLog: "Stop command finished\n",
-                failureLog: "Stop command failed\n"
-            ) { [weak self] success in
-                guard let self else { return }
-                if success {
-                    self.finalizeDisconnect(
-                        nextCountryCode: nextCountryCode,
-                        nextCountryName: nextCountryName,
-                        suppressAlert: suppressAlert
-                    )
-                } else {
-                    self.fallbackDisconnect(
-                        nextCountryCode: nextCountryCode,
-                        nextCountryName: nextCountryName,
-                        suppressAlert: suppressAlert
-                    )
-                }
-            }
-            return
+        } else {
+            appendText("Attempting fallback pkill openvpn\n", to: launcherLogURL)
         }
 
-        fallbackDisconnect(
-            nextCountryCode: nextCountryCode,
-            nextCountryName: nextCountryName,
-            suppressAlert: suppressAlert
-        )
+        VPNRuntimeService.runAdminShellCommand(
+            shellCommand: shellCommand,
+            launcherLogPath: launcherLogPath,
+            successLog: "Stop command finished\n",
+            failureLog: "Stop command failed\n"
+        ) { [weak self] success in
+            guard let self else { return }
+            if success {
+                self.finalizeDisconnect(
+                    nextCountryCode: nextCountryCode,
+                    nextCountryName: nextCountryName,
+                    suppressAlert: suppressAlert
+                )
+            } else {
+                self.updateStatus("Failed")
+                self.showAlert(title: "Disconnect Failed", message: "Failed to stop openvpn")
+            }
+        }
     }
 
     func checkIPv4() {
         fetchCurrentIPv4 { [weak self] ip in
             guard let self, let ip else { return }
             self.currentIPv4 = ip
+            self.showAlert(title: "Current IPv4", message: ip)
         } onFailure: { [weak self] in
             self?.updateStatus("Failed")
         }
@@ -215,7 +186,7 @@ final class AppState: ObservableObject {
         let candidates = [
             currentOpenVPNLogURL,
             currentLogFileURL,
-            latestLog(in: runtimeLogsURL),
+            runtimeService.latestLog(in: runtimeService.logsURL),
             latestLog(in: logsDirectoryURL),
         ].compactMap { $0 }
 
@@ -264,7 +235,7 @@ final class AppState: ObservableObject {
         return nil
     }
 
-    private func startDryRun(scriptURL: URL, countryCode: String, countryName: String) {
+    private func startDryRun(scriptURL: URL, countryCode: String) {
         let process = Process()
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
@@ -318,36 +289,55 @@ final class AppState: ObservableObject {
 
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                AppState.appendText("Background real connect started\n", toPath: context.launcherLogPath)
+                VPNRuntimeService.appendText("Background real connect started\n", toPath: context.launcherLogPath)
+                try self.runtimeService.prepareRuntimeDirectories()
                 try AppState.generateRuntimeOVPN(context: context)
-                let ovpnPath = try AppState.latestOVPNFile(in: context.runtimeGeneratedPath)
-                try AppState.writeRuntimeScript(context: context, ovpnPath: ovpnPath)
-                AppState.appendText("Runtime script written\n", toPath: context.launcherLogPath)
-                AppState.appendText("pid file path: \(context.pidPath)\n", toPath: context.launcherLogPath)
-                AppState.appendText("Background real connect finished setup\n", toPath: context.launcherLogPath)
-                AppState.appendText("start monitoring log\n", toPath: context.launcherLogPath)
+                let ovpnURL = try self.runtimeService.latestOVPNFile()
+                let runtimeLogURL = self.runtimeService.makeRuntimeOpenVPNLogURL(countryCode: countryCode)
+                try self.runtimeService.writeRunScript(
+                    openvpnPath: context.openvpnPath,
+                    configPath: ovpnURL.path,
+                    logPath: runtimeLogURL.path
+                )
+                VPNRuntimeService.appendText("Runtime script written\n", toPath: context.launcherLogPath)
+                VPNRuntimeService.appendText("pid file path: \(self.runtimeService.pidURL.path)\n", toPath: context.launcherLogPath)
 
-                AppState.runAdminShellCommand(
-                    shellCommand: AppState.shellQuote(context.runScriptPath),
+                VPNRuntimeService.runAdminShellCommand(
+                    shellCommand: VPNRuntimeService.shellQuote(self.runtimeService.runScriptURL.path),
                     launcherLogPath: context.launcherLogPath,
                     successLog: "Admin osascript returned\n",
                     failureLog: "Error if any: failed to start admin script\n"
-                ) { success in
+                ) { [weak self] success in
+                    guard let self else { return }
                     if success {
-                        self.startConnectionMonitor()
+                        self.currentOpenVPNLogURL = runtimeLogURL
+                        self.connectedCountryCode = countryCode
+                        self.connectedCountryName = countryName
+                        self.pendingCountryCode = countryCode
+                        self.pendingCountryName = countryName
+                        self.startConnectionMonitor(
+                            countryCode: countryCode,
+                            countryName: countryName,
+                            preConnectIPv4: self.baselineIPv4,
+                            openvpnLogPath: runtimeLogURL.path
+                        )
                     } else {
                         self.isProcessRunning = false
+                        self.connectedCountryCode = nil
+                        self.connectedCountryName = nil
                         self.updateStatus("Failed")
                         self.showAlert(title: "Connection failed", message: "Open Latest Log for details.")
                     }
                 }
             } catch {
-                AppState.appendText(
+                VPNRuntimeService.appendText(
                     "Background real connect error: \(error.localizedDescription)\n",
                     toPath: context.launcherLogPath
                 )
                 Task { @MainActor in
                     self.isProcessRunning = false
+                    self.connectedCountryCode = nil
+                    self.connectedCountryName = nil
                     self.updateStatus("Failed")
                     self.showAlert(title: "Connection failed", message: "Open Latest Log for details.")
                 }
@@ -360,28 +350,17 @@ final class AppState: ObservableObject {
         countryCode: String,
         countryName: String
     ) -> RealConnectContext {
-        prepareRuntimeDirectories()
-
-        let openvpnPath = findOpenVPNBinary()?.path ?? "/opt/homebrew/sbin/openvpn"
-        let runtimeLogURL = makeRuntimeOpenVPNLogURL(countryCode: countryCode)
-        currentOpenVPNLogURL = runtimeLogURL
-
         let context = RealConnectContext(
             countryCode: countryCode,
             countryName: countryName,
             scriptPath: scriptURL.path,
             repoRootPath: repoRootURL.path,
-            runtimeBasePath: runtimeBaseURL.path,
-            runtimeGeneratedPath: runtimeGeneratedURL.path,
-            runtimeLogsPath: runtimeLogsURL.path,
-            openvpnPath: openvpnPath,
-            preConnectIPv4: baselineIPv4,
+            runtimeBasePath: runtimeService.baseURL.path,
+            runtimeGeneratedPath: runtimeService.generatedURL.path,
+            openvpnPath: findOpenVPNBinary()?.path ?? "/opt/homebrew/sbin/openvpn",
             topCandidates: topCandidates,
             preferTCP443: preferTCP443,
             preferUDP: preferUDP,
-            logPath: runtimeLogURL.path,
-            pidPath: runtimePIDURL.path,
-            runScriptPath: runtimeScriptURL.path,
             launcherLogPath: launcherLogURL.path
         )
         appendText("RealConnectContext built on main actor\n", to: launcherLogURL)
@@ -397,111 +376,99 @@ final class AppState: ObservableObject {
         process.standardOutput = Pipe()
         process.standardError = Pipe()
 
-        appendText("before starting real connect\n", toPath: context.launcherLogPath)
+        VPNRuntimeService.appendText("before starting real connect\n", toPath: context.launcherLogPath)
         try process.run()
         process.waitUntilExit()
-        appendText("after starting real connect scaffold\n", toPath: context.launcherLogPath)
+        VPNRuntimeService.appendText("after starting real connect scaffold\n", toPath: context.launcherLogPath)
 
         if process.terminationStatus != 0 {
             throw NSError(domain: "VPNGateOneClick", code: Int(process.terminationStatus), userInfo: nil)
         }
     }
 
-    private nonisolated static func latestOVPNFile(in directoryPath: String) throws -> String {
-        let directoryURL = URL(fileURLWithPath: directoryPath, isDirectory: true)
-        let urls = try FileManager.default.contentsOfDirectory(
-            at: directoryURL,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        )
-        guard let latest = urls
-            .filter({ $0.pathExtension == "ovpn" })
-            .sorted(by: {
-                let lhs = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                let rhs = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                return lhs > rhs
-            })
-            .first else {
-            throw NSError(domain: "VPNGateOneClick", code: 1, userInfo: nil)
-        }
-        return latest.path
-    }
-
-    private nonisolated static func writeRuntimeScript(context: RealConnectContext, ovpnPath: String) throws {
-        let script = """
-        #!/bin/zsh
-        set -euo pipefail
-        cd \(shellQuote(context.runtimeBasePath))
-        mkdir -p generated logs
-        \(shellQuote(context.openvpnPath)) --config \(shellQuote(ovpnPath)) >> \(shellQuote(context.logPath)) 2>&1 &
-        echo $! > \(shellQuote(context.pidPath))
-        exit 0
-        """
-        let scriptURL = URL(fileURLWithPath: context.runScriptPath)
-        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: context.runScriptPath)
-    }
-
-    private nonisolated static func runAdminShellCommand(
-        shellCommand: String,
-        launcherLogPath: String,
-        successLog: String,
-        failureLog: String,
-        completion: @escaping @MainActor (Bool) -> Void
+    private func startConnectionMonitor(
+        countryCode: String,
+        countryName: String,
+        preConnectIPv4: String?,
+        openvpnLogPath: String
     ) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", "do shell script \(appleScriptStringLiteral(shellCommand)) with administrator privileges"]
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
-
-        appendText("osascript started\n", toPath: launcherLogPath)
-
-        DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                try process.run()
-                process.waitUntilExit()
-                Task { @MainActor in
-                    if process.terminationStatus == 0 {
-                        appendText(successLog, toPath: launcherLogPath)
-                        completion(true)
-                    } else {
-                        appendText(failureLog, toPath: launcherLogPath)
-                        completion(false)
-                    }
-                }
-            } catch {
-                Task { @MainActor in
-                    appendText("Error if any: \(error.localizedDescription)\n", toPath: launcherLogPath)
-                    appendText(failureLog, toPath: launcherLogPath)
-                    completion(false)
+        stopConnectionMonitor()
+        let context = ConnectionMonitorContext(
+            countryCode: countryCode,
+            countryName: countryName,
+            preConnectIPv4: preConnectIPv4,
+            openvpnLogPath: openvpnLogPath,
+            pidPath: runtimeService.pidURL.path,
+            launcherLogPath: launcherLogURL.path,
+            pollIntervalSeconds: 2
+        )
+        appendText("monitor context created\n", to: launcherLogURL)
+        let stream = connectionMonitor.start(context: context)
+        monitorConsumerTask = Task { [weak self] in
+            for await event in stream {
+                await MainActor.run {
+                    self?.applyMonitorEvent(event)
                 }
             }
         }
     }
 
-    private func fallbackDisconnect(
-        nextCountryCode: String?,
-        nextCountryName: String?,
-        suppressAlert: Bool
-    ) {
-        appendText("Attempting fallback pkill openvpn\n", to: launcherLogURL)
-        AppState.runAdminShellCommand(
-            shellCommand: "pkill openvpn",
-            launcherLogPath: launcherLogURL.path,
-            successLog: "Stop command finished\n",
-            failureLog: "Stop command failed\n"
-        ) { [weak self] success in
-            guard let self else { return }
-            if success {
-                self.finalizeDisconnect(
-                    nextCountryCode: nextCountryCode,
-                    nextCountryName: nextCountryName,
-                    suppressAlert: suppressAlert
-                )
-            } else {
-                self.updateStatus("Failed")
-                self.showAlert(title: "Disconnect Failed", message: "Failed to stop openvpn")
+    private func stopConnectionMonitor() {
+        monitorConsumerTask?.cancel()
+        monitorConsumerTask = nil
+        connectionMonitor.stop(launcherLogPath: launcherLogURL.path)
+    }
+
+    private func applyMonitorEvent(_ event: MonitorEvent) {
+        switch event {
+        case .connected(let ip):
+            appendText("monitor event: connected\n", to: launcherLogURL)
+            if let ip {
+                currentIPv4 = ip
+            }
+            pendingCountryCode = nil
+            pendingCountryName = nil
+            isProcessRunning = false
+            updateStatus("Connected to \(connectedCountryName ?? "Unknown")")
+            if !didNotifyConnected {
+                didNotifyConnected = true
+                showAlert(title: "Connected", message: "Connected. Check IPv4 with curl -4 if needed.")
+            }
+        case .disconnected(let ip):
+            appendText("monitor event: disconnected\n", to: launcherLogURL)
+            if let ip {
+                currentIPv4 = ip
+            }
+            connectedCountryCode = nil
+            connectedCountryName = nil
+            pendingCountryCode = nil
+            pendingCountryName = nil
+            isProcessRunning = false
+            updateStatus("Disconnected")
+            stopConnectionMonitor()
+        case .failed(let message):
+            appendText("monitor event: failed\n", to: launcherLogURL)
+            connectedCountryCode = nil
+            connectedCountryName = nil
+            pendingCountryCode = nil
+            pendingCountryName = nil
+            isProcessRunning = false
+            updateStatus("Failed")
+            showAlert(title: "Connection failed", message: message)
+            stopConnectionMonitor()
+        case .logUpdated:
+            break
+        case .timeout:
+            appendText("monitor event: failed\n", to: launcherLogURL)
+            updateStatus("Failed")
+            showAlert(title: "Connection failed", message: "Connection monitoring timed out.")
+            stopConnectionMonitor()
+        case .stillConnecting(let ip):
+            if let ip {
+                currentIPv4 = ip
+            }
+            if let countryName = pendingCountryName ?? connectedCountryName {
+                updateStatus("Connecting to \(countryName)...")
             }
         }
     }
@@ -511,13 +478,12 @@ final class AppState: ObservableObject {
         nextCountryName: String?,
         suppressAlert: Bool
     ) {
-        try? FileManager.default.removeItem(at: runtimePIDURL)
+        runtimeService.removePIDFile()
         connectedCountryCode = nil
         connectedCountryName = nil
         pendingCountryCode = nil
         pendingCountryName = nil
         didNotifyConnected = false
-        stopConnectionMonitor()
         fetchCurrentIPv4 { [weak self] ip in
             guard let self else { return }
             if let ip {
@@ -617,12 +583,6 @@ final class AppState: ObservableObject {
         return environment
     }
 
-    private func prepareRuntimeDirectories() {
-        try? FileManager.default.createDirectory(at: runtimeGeneratedURL, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: runtimeLogsURL, withIntermediateDirectories: true)
-        appendText("Prepared runtime directory: \(runtimeBaseURL.path)\n", to: launcherLogURL)
-    }
-
     private func makePipeHandler() -> @Sendable (FileHandle) -> Void {
         { [weak self] handle in
             let data = handle.availableData
@@ -633,54 +593,7 @@ final class AppState: ObservableObject {
                 if let logURL = self.currentLogFileURL {
                     self.appendText(text, to: logURL)
                 }
-                self.detectStatusSignals(in: text)
             }
-        }
-    }
-
-    private func startConnectionMonitor() {
-        stopConnectionMonitor()
-        appendText("start monitoring log\n", to: launcherLogURL)
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        timer.schedule(deadline: .now() + 1, repeating: 2)
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            Task { @MainActor in
-                self.pollConnectionState()
-            }
-        }
-        monitorTimer = timer
-        timer.resume()
-    }
-
-    private func stopConnectionMonitor() {
-        monitorTimer?.cancel()
-        monitorTimer = nil
-        isCheckingIPv4 = false
-    }
-
-    private func pollConnectionState() {
-        if let logURL = currentOpenVPNLogURL,
-           let text = try? String(contentsOf: logURL, encoding: .utf8) {
-            detectStatusSignals(in: text)
-        }
-
-        guard pendingCountryCode != nil, !isCheckingIPv4 else { return }
-        isCheckingIPv4 = true
-        fetchCurrentIPv4 { [weak self] ip in
-            guard let self else { return }
-            self.isCheckingIPv4 = false
-            guard let ip else { return }
-            let previous = self.currentIPv4
-            self.currentIPv4 = ip
-            if self.statusMessage.hasPrefix("Connecting"),
-               let baseline = self.baselineIPv4,
-               ip != baseline,
-               ip != previous {
-                self.markConnected()
-            }
-        } onFailure: { [weak self] in
-            self?.isCheckingIPv4 = false
         }
     }
 
@@ -716,32 +629,6 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func detectStatusSignals(in text: String) {
-        if text.contains("Initialization Sequence Completed") {
-            appendText("detected connected\n", to: launcherLogURL)
-            markConnected()
-            return
-        }
-        if text.localizedCaseInsensitiveContains("error") || text.localizedCaseInsensitiveContains("failed") {
-            appendText("detected failed\n", to: launcherLogURL)
-            updateStatus("Failed")
-        }
-    }
-
-    private func markConnected() {
-        guard let countryCode = pendingCountryCode, let countryName = pendingCountryName else { return }
-        connectedCountryCode = countryCode
-        connectedCountryName = countryName
-        pendingCountryCode = nil
-        pendingCountryName = nil
-        isProcessRunning = false
-        updateStatus("Connected to \(countryName)")
-        if !didNotifyConnected {
-            didNotifyConnected = true
-            showAlert(title: "Connected", message: "Connected. Check IPv4 with curl -4 if needed.")
-        }
-    }
-
     private func handleDryRunTermination(_ process: Process) {
         currentProcess = nil
         isProcessRunning = false
@@ -754,19 +641,7 @@ final class AppState: ObservableObject {
     }
 
     private func appendText(_ text: String, to logURL: URL) {
-        AppState.appendText(text, toPath: logURL.path)
-    }
-
-    private nonisolated static func appendText(_ text: String, toPath logPath: String) {
-        let data = Data(text.utf8)
-        if FileManager.default.fileExists(atPath: logPath) {
-            guard let handle = try? FileHandle(forWritingTo: URL(fileURLWithPath: logPath)) else { return }
-            defer { try? handle.close() }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: data)
-            return
-        }
-        try? data.write(to: URL(fileURLWithPath: logPath))
+        VPNRuntimeService.appendText(text, toPath: logURL.path)
     }
 
     private func latestLog(in directory: URL) -> URL? {
@@ -794,13 +669,6 @@ final class AppState: ObservableObject {
         return logsDirectoryURL.appendingPathComponent("swift_app_\(countryCode)_\(timestamp).log")
     }
 
-    private func makeRuntimeOpenVPNLogURL(countryCode: String) -> URL {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyyMMdd_HHmmss"
-        let timestamp = formatter.string(from: Date())
-        return runtimeLogsURL.appendingPathComponent("openvpn_\(countryCode)_\(timestamp).log")
-    }
-
     private func showAlert(title: String, message: String) {
         let alert = NSAlert()
         alert.messageText = title
@@ -813,16 +681,5 @@ final class AppState: ObservableObject {
         appendText("Status update requested: \(newStatus)\n", to: launcherLogURL)
         statusMessage = newStatus
         appendText("Status update applied: \(newStatus)\n", to: launcherLogURL)
-    }
-
-    private nonisolated static func shellQuote(_ text: String) -> String {
-        "'" + text.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
-    }
-
-    private nonisolated static func appleScriptStringLiteral(_ text: String) -> String {
-        let escaped = text
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        return "\"\(escaped)\""
     }
 }

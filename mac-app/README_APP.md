@@ -67,6 +67,8 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - PID は `/tmp/vpngate-oneclick-runtime/openvpn.pid` で管理します。
 - real-connect では MainActor 上で実行パスを先に解決し、バックグラウンド処理にはパス文字列だけを渡します。
 - これは Swift Concurrency の actor isolation 違反を避けるためです。
+- 機能は維持したまま、監視処理を `VPNConnectionMonitor` へ分離しています。
+- background 処理は `Sendable` な context だけを扱い、UI 更新は MainActor に戻して行います。
 
 想定コマンド:
 
@@ -115,6 +117,7 @@ python3 vpngate_connect.py --country JP --top 3 --connect --openvpn-path /opt/ho
 - 開発版の `Disconnect` は `pkill openvpn` を管理者権限で実行します。
 - この方式では、他の OpenVPN 接続もまとめて止める可能性があります。
 - real-connect 時の接続プロセス監視は開発版の暫定実装で、`osascript` とログ監視の制限があります。
+- 接続確認は OpenVPN ログの `Initialization Sequence Completed` と `curl -4 https://ifconfig.me` の IPv4 変化の両方を見ます。
 - Disconnect は原則 PID ファイルの対象だけを停止し、PID がない場合のみ fallback として `pkill openvpn` を使います。
 - 開発版ではアプリ終了後も OpenVPN プロセスが残る可能性があります。
 
