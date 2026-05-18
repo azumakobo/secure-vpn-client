@@ -21,6 +21,7 @@ from typing import Iterable, List, Optional, Sequence
 API_URL = "https://www.vpngate.net/api/iphone/"
 DEFAULT_TOP = 5
 REQUEST_TIMEOUT_SECONDS = 20
+DEFAULT_CANDIDATE_TIMEOUT_SECONDS = 20
 _ACTIVE_OPENVPN_PROCESS: Optional[subprocess.Popen[str]] = None
 
 
@@ -53,6 +54,11 @@ class RankedServer:
     openvpn_config_text: str
     supports_udp: bool
     supports_tcp_443: bool
+    displayed_protocol: str
+    effective_proto: str
+    remote_lines: list[str]
+    remote_host: str
+    remote_port: str
 
 
 @dataclass
@@ -115,6 +121,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-base-dir",
         help="generated/ と logs/ を作る出力ベースディレクトリ。未指定時は環境変数またはスクリプト位置を使う",
+    )
+    parser.add_argument(
+        "--candidate-timeout",
+        type=int,
+        default=DEFAULT_CANDIDATE_TIMEOUT_SECONDS,
+        help=f"1候補あたりの openvpn 試行秒数。デフォルトは {DEFAULT_CANDIDATE_TIMEOUT_SECONDS}",
     )
     return parser
 
@@ -275,13 +287,18 @@ def rank_servers(
                 record.host_name,
             )
             continue
-        supports_tcp_443, supports_udp = detect_transport_support(config_text)
+        metadata = extract_ovpn_metadata(config_text)
         ranked.append(
             RankedServer(
                 record=record,
                 openvpn_config_text=config_text,
-                supports_udp=supports_udp,
-                supports_tcp_443=supports_tcp_443,
+                supports_udp=bool(metadata["supports_udp"]),
+                supports_tcp_443=bool(metadata["supports_tcp_443"]),
+                displayed_protocol=str(metadata["displayed_protocol"]),
+                effective_proto=str(metadata["effective_proto"]),
+                remote_lines=list(metadata["remote_lines"]),
+                remote_host=str(metadata["remote_host"]),
+                remote_port=str(metadata["remote_port"]),
             )
         )
 
@@ -317,7 +334,11 @@ def list_countries(records: Sequence[ServerRecord]) -> List[tuple[str, str]]:
     return sorted(mapping.items())
 
 
-def list_country_stats(records: Sequence[ServerRecord]) -> List[CountryStats]:
+def list_country_stats(
+    records: Sequence[ServerRecord],
+    prefer_tcp_443: bool = False,
+    prefer_udp: bool = False,
+) -> List[CountryStats]:
     mapping: dict[str, CountryStats] = {}
     for record in records:
         if not record.country_short or not record.country_long:
@@ -343,12 +364,64 @@ def list_country_stats(records: Sequence[ServerRecord]) -> List[CountryStats]:
 
 
 def detect_transport_support(config_text: str) -> tuple[bool, bool]:
-    lower_text = config_text.lower()
-    supports_tcp_443 = (
-        "proto tcp" in lower_text and "remote " in lower_text and " 443" in lower_text
-    )
-    supports_udp = "proto udp" in lower_text
-    return supports_tcp_443, supports_udp
+    metadata = extract_ovpn_metadata(config_text)
+    return bool(metadata["supports_tcp_443"]), bool(metadata["supports_udp"])
+
+
+def extract_ovpn_metadata(config_text: str) -> dict[str, object]:
+    proto_value = "unknown"
+    remote_lines = extract_remote_lines(config_text)
+    for raw_line in config_text.splitlines():
+        line = raw_line.strip()
+        if line.lower().startswith("proto "):
+            parts = line.split(maxsplit=1)
+            if len(parts) == 2:
+                proto_value = parts[1].strip().lower()
+                break
+
+    remote_host = ""
+    remote_port = ""
+    if remote_lines:
+        parts = remote_lines[0].split()
+        if len(parts) >= 3:
+            remote_host = parts[1]
+            remote_port = parts[2]
+
+    supports_tcp_443 = proto_value.startswith("tcp") and remote_port == "443"
+    supports_udp = proto_value.startswith("udp")
+    if proto_value.startswith("tcp"):
+        displayed_protocol = "TCP"
+    elif proto_value.startswith("udp"):
+        displayed_protocol = "UDP"
+    else:
+        displayed_protocol = proto_value.upper() if proto_value != "unknown" else "OTHER"
+
+    return {
+        "effective_proto": proto_value,
+        "displayed_protocol": displayed_protocol,
+        "remote_lines": remote_lines,
+        "remote_host": remote_host,
+        "remote_port": remote_port,
+        "supports_tcp_443": supports_tcp_443,
+        "supports_udp": supports_udp,
+    }
+
+
+def protocol_summary(candidate: RankedServer) -> str:
+    if candidate.displayed_protocol == "TCP" and candidate.remote_port == "443":
+        return "TCP443"
+    if candidate.displayed_protocol in {"TCP", "UDP"}:
+        return candidate.displayed_protocol
+    return candidate.displayed_protocol or "OTHER"
+
+
+def extract_remote_lines(config_text: str) -> list[str]:
+    remote_lines: list[str] = []
+    for raw_line in config_text.splitlines():
+        line = raw_line.strip()
+        if line.lower().startswith("remote "):
+            remote_lines.append(line)
+    return remote_lines
 
 
 def sanitize_filename(text: str) -> str:
@@ -400,12 +473,8 @@ def save_ovpn(server: RankedServer, generated_dir: Path) -> Path:
 def print_candidates(candidates: Sequence[RankedServer], top_n: int) -> None:
     print(f"上位 {min(top_n, len(candidates))} 件の候補:")
     for index, candidate in enumerate(candidates[:top_n], start=1):
-        transport = []
-        if candidate.supports_tcp_443:
-            transport.append("TCP443")
-        if candidate.supports_udp:
-            transport.append("UDP")
-        transport_label = ",".join(transport) if transport else "不明"
+        transport_label = protocol_summary(candidate)
+        remote_lines = extract_remote_lines(candidate.openvpn_config_text)
         print(
             f"{index}. {candidate.record.country_short} {candidate.record.country_long} "
             f"{candidate.record.host_name} "
@@ -414,22 +483,47 @@ def print_candidates(candidates: Sequence[RankedServer], top_n: int) -> None:
             f"Score={candidate.record.score} "
             f"Proto={transport_label}"
         )
+        if remote_lines:
+            print(
+                f"   effective_proto={candidate.effective_proto} "
+                f"remote={' | '.join(remote_lines[:3])}"
+            )
 
 
 def resolve_openvpn_path(openvpn_path_arg: Optional[str]) -> str:
-    explicit_path = openvpn_path_arg or os.environ.get("VPNGATE_OPENVPN_PATH", "").strip()
-    if explicit_path:
-        candidate = Path(explicit_path).expanduser()
-        if candidate.exists():
-            return str(candidate)
-        raise VpnGateError(f"指定された openvpn パスが見つかりません: {candidate}")
+    tried_paths: list[str] = []
+    candidates: list[Path] = []
 
-    openvpn_path = shutil.which("openvpn")
-    if not openvpn_path:
-        raise VpnGateError(
-            "openvpn コマンドが見つかりません。READMEのHomebrew手順でインストールしてください。"
-        )
-    return openvpn_path
+    explicit_path = (openvpn_path_arg or "").strip()
+    env_path = os.environ.get("VPNGATE_OPENVPN_PATH", "").strip()
+    which_path = shutil.which("openvpn")
+
+    for raw_path in [
+        explicit_path,
+        env_path,
+        which_path or "",
+        "/opt/homebrew/sbin/openvpn",
+        "/opt/homebrew/opt/openvpn/sbin/openvpn",
+        "/usr/local/sbin/openvpn",
+        "/usr/local/opt/openvpn/sbin/openvpn",
+    ]:
+        if not raw_path:
+            continue
+        candidate = Path(raw_path).expanduser()
+        if str(candidate) not in tried_paths:
+            tried_paths.append(str(candidate))
+            candidates.append(candidate)
+
+    for candidate in candidates:
+        if candidate.exists() and os.access(candidate, os.X_OK):
+            return str(candidate)
+
+    tried_label = ", ".join(tried_paths) if tried_paths else "(none)"
+    raise VpnGateError(
+        "openvpn was not found. "
+        f"Tried: {tried_label}. "
+        "If Homebrew is used on Apple Silicon, pass --openvpn-path /opt/homebrew/sbin/openvpn."
+    )
 
 
 def validate_config_file_access(config_path: Path) -> None:
@@ -449,13 +543,29 @@ def validate_config_file_access(config_path: Path) -> None:
     )
 
 
-def connect_openvpn(config_path: Path, openvpn_path_arg: Optional[str]) -> tuple[int, str]:
+def connect_openvpn(
+    config_path: Path,
+    openvpn_path_arg: Optional[str],
+    candidate_timeout: int,
+) -> tuple[int, str]:
     global _ACTIVE_OPENVPN_PROCESS
     openvpn_path = resolve_openvpn_path(openvpn_path_arg)
     validate_config_file_access(config_path)
-    logging.info("Launching openvpn with config=%s", config_path)
+    logging.info("Launching openvpn_path=%s config=%s", openvpn_path, config_path)
     process = subprocess.Popen(
-        [openvpn_path, "--config", str(config_path)],
+        [
+            openvpn_path,
+            "--config",
+            str(config_path),
+            "--connect-retry-max",
+            "1",
+            "--connect-timeout",
+            "8",
+            "--server-poll-timeout",
+            "8",
+            "--resolv-retry",
+            "1",
+        ],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -463,14 +573,24 @@ def connect_openvpn(config_path: Path, openvpn_path_arg: Optional[str]) -> tuple
     )
     _ACTIVE_OPENVPN_PROCESS = process
     output_lines: list[str] = []
-    assert process.stdout is not None
     try:
-        for line in process.stdout:
+        try:
+            stdout_text, _ = process.communicate(timeout=candidate_timeout)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            try:
+                stdout_text, _ = process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                stdout_text, _ = process.communicate()
+            output_lines.extend(stdout_text.splitlines(keepends=True))
+            for line in output_lines:
+                sys.stdout.write(line)
+            return -9, f"timeout after {candidate_timeout}s"
+        output_lines.extend(stdout_text.splitlines(keepends=True))
+        for line in output_lines:
             sys.stdout.write(line)
-            output_lines.append(line)
-            if len(output_lines) > 200:
-                output_lines = output_lines[-200:]
-        return_code = process.wait()
+        return_code = process.returncode
     finally:
         _ACTIVE_OPENVPN_PROCESS = None
     reason = summarize_openvpn_failure("".join(output_lines), return_code)
@@ -481,18 +601,45 @@ def connect_with_failover(
     candidates: Sequence[RankedServer],
     generated_dir: Path,
     openvpn_path_arg: Optional[str],
+    candidate_timeout: int,
     initial_config: Optional[tuple[RankedServer, Path]] = None,
 ) -> tuple[Path, int]:
     last_error: Optional[VpnGateError] = None
+    last_reason = "unknown error"
     initial_host = initial_config[0].record.host_name if initial_config else None
     selected_candidates = list(candidates)
+    openvpn_path = resolve_openvpn_path(openvpn_path_arg)
     for index, candidate in enumerate(selected_candidates, start=1):
         if initial_config and candidate.record.host_name == initial_host:
             config_path = initial_config[1]
         else:
             config_path = save_ovpn(candidate, generated_dir)
+        remote_lines = extract_remote_lines(candidate.openvpn_config_text)
+        logging.info(
+            "Trying candidate index=%s countryCode=%s countryName=%s hostName=%s ip=%s ping=%s speed=%s score=%s displayed_protocol=%s effective_proto=%s remote_host=%s remote_port=%s ovpn=%s openvpn_path=%s timeout_seconds=%s remote=%s",
+            index,
+            candidate.record.country_short,
+            candidate.record.country_long,
+            candidate.record.host_name,
+            candidate.record.ip,
+            candidate.record.ping,
+            candidate.record.speed,
+            candidate.record.score,
+            protocol_summary(candidate),
+            candidate.effective_proto,
+            candidate.remote_host,
+            candidate.remote_port,
+            config_path,
+            openvpn_path,
+            candidate_timeout,
+            " | ".join(remote_lines) if remote_lines else "(none)",
+        )
         try:
-            return_code, failure_reason = connect_openvpn(config_path, openvpn_path_arg)
+            return_code, failure_reason = connect_openvpn(
+                config_path,
+                openvpn_path,
+                candidate_timeout,
+            )
         except VpnGateError as exc:
             last_error = exc
             logging.warning(
@@ -504,31 +651,46 @@ def connect_with_failover(
             continue
         if return_code == 0:
             return config_path, return_code
+        last_reason = failure_reason
         logging.warning(
             "candidate %s failed: %s (host=%s)",
             index,
             failure_reason,
             candidate.record.host_name,
         )
+        if failure_reason.startswith("timeout after "):
+            logging.warning(
+                "candidate %s failed: timeout after %ss; moving to next candidate",
+                index,
+                candidate_timeout,
+            )
     if last_error:
         raise last_error
     country_name = selected_candidates[0].record.country_long if selected_candidates else "unknown"
     raise VpnGateError(
-        f"all {len(selected_candidates)} {country_name} candidates failed. "
-        "Try Refresh Server List or increase Top Candidates."
+        f"Failed: {country_name} has {len(candidates)} listed candidates. "
+        f"Tried {len(selected_candidates)}. All failed. Last reason: {last_reason}"
     )
 
 
 def summarize_openvpn_failure(output_text: str, return_code: int) -> str:
     lower_text = output_text.lower()
+    if "error opening configuration file" in lower_text:
+        return "config open error"
+    if "connection refused" in lower_text:
+        return "connection refused"
     if "tls error" in lower_text:
         return "TLS error"
     if "auth_failed" in lower_text or "authentication failed" in lower_text:
-        return "authentication failed"
+        return "AUTH_FAILED"
     if "timeout" in lower_text or "inactivity timeout" in lower_text:
         return "timeout"
+    if "cannot ioctl tunsetiff" in lower_text or "route: writing to routing socket" in lower_text:
+        return "route / tun error"
     if "options error" in lower_text:
         return "options error"
+    if "unknown/unsupported protocol" in lower_text:
+        return "unknown error"
     return f"OpenVPN exited code={return_code}"
 
 
@@ -549,6 +711,8 @@ def validate_args(args: argparse.Namespace) -> None:
         raise VpnGateError("--prefer-tcp-443 と --prefer-udp は同時指定できません。")
     if args.top <= 0:
         raise VpnGateError("--top には 1 以上の整数を指定してください。")
+    if args.candidate_timeout <= 0:
+        raise VpnGateError("--candidate-timeout には 1 以上の整数を指定してください。")
     if not args.list_countries and not args.list_country_stats and not args.country:
         raise VpnGateError("--country か --list-countries か --list-country-stats のいずれかを指定してください。")
     if args.connect and args.list_countries:
@@ -579,7 +743,11 @@ def main() -> int:
             return 0
 
         if args.list_country_stats:
-            for item in list_country_stats(records):
+            for item in list_country_stats(
+                records,
+                prefer_tcp_443=args.prefer_tcp_443,
+                prefer_udp=args.prefer_udp,
+            ):
                 print(
                     f"{item.country_short}\t{item.country_long}\t"
                     f"{item.total_count}\t{item.tcp443_count}\t{item.udp_count}"
@@ -595,6 +763,15 @@ def main() -> int:
             prefer_udp=args.prefer_udp,
         )
         print_candidates(candidates, args.top)
+        logging.info(
+            "country=%s listedCandidates=%s topCandidates=%s triedCandidates=%s preferTCP443=%s preferUDP=%s",
+            country_code,
+            len(candidates),
+            args.top,
+            min(len(candidates), args.top),
+            args.prefer_tcp_443,
+            args.prefer_udp,
+        )
 
         best_candidate = candidates[0]
         output_path = save_ovpn(best_candidate, generated_dir)
@@ -606,6 +783,7 @@ def main() -> int:
                 candidates[: args.top],
                 generated_dir,
                 args.openvpn_path,
+                args.candidate_timeout,
                 initial_config=(best_candidate, output_path),
             )
             if return_code != 0:

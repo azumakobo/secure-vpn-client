@@ -31,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var countryMenuItems: [String: NSMenuItem] = [:]
     private var dryRunItem: NSMenuItem?
     private var topCandidateChoiceItems: [Int: NSMenuItem] = [:]
+    private var candidateTimeoutChoiceItems: [Int: NSMenuItem] = [:]
     private var preferTCPItem: NSMenuItem?
     private var preferUDPItem: NSMenuItem?
     private var showUnavailableItem: NSMenuItem?
@@ -147,7 +148,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         topCandidates.submenu = buildTopCandidatesMenu()
         menu.addItem(topCandidates)
 
-        let tcp = NSMenuItem(title: "Prefer TCP 443", action: #selector(togglePreferTCP443(_:)), keyEquivalent: "")
+        let candidateTimeout = NSMenuItem(title: "Candidate Timeout", action: nil, keyEquivalent: "")
+        candidateTimeout.submenu = buildCandidateTimeoutMenu()
+        menu.addItem(candidateTimeout)
+
+        let tcp = NSMenuItem(title: "Prefer TCP 443 when available", action: #selector(togglePreferTCP443(_:)), keyEquivalent: "")
         tcp.target = self
         preferTCPItem = tcp
         menu.addItem(tcp)
@@ -185,6 +190,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return menu
     }
 
+    private func buildCandidateTimeoutMenu() -> NSMenu {
+        let menu = NSMenu()
+        for value in [10, 20, 30] {
+            let item = NSMenuItem(
+                title: "\(value) sec",
+                action: #selector(selectCandidateTimeout(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = value
+            candidateTimeoutChoiceItems[value] = item
+            menu.addItem(item)
+        }
+        return menu
+    }
+
     private func bindState() {
         appState.$statusMessage
             .receive(on: DispatchQueue.main)
@@ -203,6 +224,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .sink { [weak self] _ in self?.applyMenuState() }
             .store(in: &cancellables)
         appState.$topCandidates
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyMenuState() }
+            .store(in: &cancellables)
+        appState.$candidateTimeout
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.applyMenuState() }
             .store(in: &cancellables)
@@ -230,6 +255,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dryRunItem?.state = appState.dryRun ? .on : .off
         for (value, item) in topCandidateChoiceItems {
             item.state = appState.topCandidates == value ? .on : .off
+        }
+        for (value, item) in candidateTimeoutChoiceItems {
+            item.state = appState.candidateTimeout == value ? .on : .off
         }
         preferTCPItem?.state = appState.preferTCP443 ? .on : .off
         preferUDPItem?.state = appState.preferUDP ? .on : .off
@@ -322,18 +350,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func togglePreferTCP443(_ sender: NSMenuItem) {
         appState.setPreferTCP443(!appState.preferTCP443)
         applyMenuState()
+        appState.refreshServerList()
     }
 
     @objc
     private func togglePreferUDP(_ sender: NSMenuItem) {
         appState.setPreferUDP(!appState.preferUDP)
         applyMenuState()
+        appState.refreshServerList()
     }
 
     @objc
     private func selectTopCandidates(_ sender: NSMenuItem) {
         guard let value = sender.representedObject as? Int else { return }
         appState.setTopCandidates(value)
+        applyMenuState()
+    }
+
+    @objc
+    private func selectCandidateTimeout(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? Int else { return }
+        appState.setCandidateTimeout(value)
         applyMenuState()
     }
 

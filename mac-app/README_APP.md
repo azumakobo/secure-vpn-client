@@ -62,16 +62,24 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - 将来の OpenVPN 同梱に備え、`--openvpn-path` と `VPNGATE_OPENVPN_PATH` を Python 側で受け取れるようにしています。
 - real-connect では `osascript` の `do shell script ... with administrator privileges` を使う暫定実装です。
 - real-connect では macOS の管理者パスワード入力が必要です。
+- `sudo` 相当の環境では PATH が消えることがあるため、Python CLI 側で `/opt/homebrew/sbin/openvpn` などを自動検出します。
 - real-connect 時は `/tmp/vpngate-oneclick-runtime` を出力先として使います。
 - 理由は、管理者権限で起動した OpenVPN が `Documents` 配下の `.ovpn` を読めない場合があるためです。
 - `Settings...` では今後、候補数や国リスト構成を変更できるようにする予定です。
 - `Top Candidates` は `3 / 5 / 10 / 20` から選べます。初期値は `10` です。
+- `Candidate Timeout` は `10 / 20 / 30 sec` から選べます。初期値は `20 sec` です。
+- `Prefer TCP 443 when available` は TCP 443 候補を優先する設定で、UDP 候補を除外するフィルタではありません。
 - real-connect は `/tmp/vpngate-oneclick-runtime/run_openvpn.sh` から OpenVPN をバックグラウンド起動します。
 - PID は `/tmp/vpngate-oneclick-runtime/openvpn.pid` で管理します。
 - real-connect では MainActor 上で実行パスを先に解決し、バックグラウンド処理にはパス文字列だけを渡します。
 - これは Swift Concurrency の actor isolation 違反を避けるためです。
 - 機能は維持したまま、監視処理を `VPNConnectionMonitor` へ分離しています。
 - background 処理は `Sendable` な context だけを扱い、UI 更新は MainActor に戻して行います。
+- アプリ経由の前に Python CLI 単体でも切り分けできます。
+  - `sudo python3 vpngate_connect.py --country US --top 10 --connect --openvpn-path /opt/homebrew/sbin/openvpn`
+  - `sudo python3 vpngate_connect.py --country KR --top 10 --connect --openvpn-path /opt/homebrew/sbin/openvpn`
+  - CLI 単体で成功するなら、問題は Swift アプリ経由の引数・環境・runtime script 側です。
+  - CLI 単体でも失敗するなら、問題は候補選定・OpenVPN 設定・プロトコル選択・各国サーバー品質側です。
 
 想定コマンド:
 
@@ -123,6 +131,8 @@ python3 vpngate_connect.py --country JP --top 3 --connect --openvpn-path /opt/ho
 - real-connect 時の接続プロセス監視は開発版の暫定実装で、`osascript` とログ監視の制限があります。
 - 接続確認は OpenVPN ログの `Initialization Sequence Completed` と `curl -4 https://ifconfig.me` の IPv4 変化の両方を見ます。
 - 接続失敗時は同じ国の候補を `Top Candidates` の範囲で順に再試行します。
+- 候補1件が OpenVPN 内部再試行ループで止まり続けないように、`Candidate Timeout` で1候補あたりの試行時間を制限します。
+- KR / US などは TCP / UDP や死活が不安定なため、複数候補を短時間で試す必要があります。
 - Disconnect は原則 PID ファイルの対象だけを停止し、PID がない場合のみ fallback として `pkill openvpn` を使います。
 - 開発版ではアプリ終了後も OpenVPN プロセスが残る可能性があります。
 

@@ -11,6 +11,7 @@ VPN Gate Academic Experiment の公式CSV APIを使い、指定国の公開中�
 - `CountryShort` による国コード絞り込み
 - `Ping` が小さく、`Speed` と `Score` が高い候補を優先
 - `--prefer-tcp-443` と `--prefer-udp` に対応
+- `--candidate-timeout` で1候補あたりの接続試行秒数を制限
 - 生成ファイルは `generated/`、ログは `logs/` に timestamp 付きで保存
 - デフォルト動作は dry-run 相当
 
@@ -63,6 +64,8 @@ TCP 443 を優先:
 python3 vpngate_connect.py --country US --prefer-tcp-443
 ```
 
+このオプションは TCP 443 候補を「優先」するだけで、UDP 候補を除外しません。
+
 UDP を優先:
 
 ```bash
@@ -73,6 +76,18 @@ python3 vpngate_connect.py --country US --prefer-udp
 
 ```bash
 sudo python3 vpngate_connect.py --country US --connect
+```
+
+Homebrew の OpenVPN を Apple Silicon Mac で確実に使う場合:
+
+```bash
+sudo python3 vpngate_connect.py --country KR --top 10 --connect --openvpn-path /opt/homebrew/sbin/openvpn
+```
+
+1候補が内部再試行ループで止まり続けないようにする例:
+
+```bash
+sudo python3 vpngate_connect.py --country KR --top 10 --connect --openvpn-path /opt/homebrew/sbin/openvpn --candidate-timeout 20
 ```
 
 `--connect` を明示指定しない限り、接続は行いません。`--dry-run` は明示用オプションで、現状のデフォルト動作と同等です。
@@ -101,6 +116,8 @@ sudo python3 vpngate_connect.py --country US --connect
 - 本ツールは合法的な接続確認、地域表示確認、研究・検証用途を想定しています。
 - 接続できない場合は、別候補へ切り替える必要があります。
 - macOS で `openvpn` 実行に `sudo` が必要な場合があります。
+- `sudo` 実行時は PATH が消えることがあるため、本ツールは `/opt/homebrew/sbin/openvpn` などの既知パスも自動探索します。
+- KR / US などは TCP / UDP や死活が不安定なため、複数候補を短時間で試す必要があります。
 
 ## セキュリティ方針
 

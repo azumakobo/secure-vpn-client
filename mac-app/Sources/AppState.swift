@@ -11,6 +11,7 @@ struct RealConnectContext: Sendable {
     let runtimeGeneratedPath: String
     let openvpnPath: String
     let topCandidates: Int
+    let candidateTimeout: Int
     let preferTCP443: Bool
     let preferUDP: Bool
     let launcherLogPath: String
@@ -31,6 +32,7 @@ final class AppState: ObservableObject {
     @Published var isProcessRunning = false
     @Published var dryRun = true
     @Published var topCandidates = 10
+    @Published var candidateTimeout = 20
     @Published var preferTCP443 = false
     @Published var preferUDP = false
     @Published var showUnavailableCountries = true
@@ -103,6 +105,10 @@ final class AppState: ObservableObject {
 
     func connect(countryCode: String, countryName: String) {
         appendText("Connect action received country=\(countryCode)\n", to: launcherLogURL)
+        appendText(
+            "connect requested countryName=\(countryName) countryCode=\(countryCode)\n",
+            to: launcherLogURL
+        )
 
         guard !isProcessRunning else {
             updateStatus("Failed")
@@ -225,6 +231,10 @@ final class AppState: ObservableObject {
         topCandidates = value
     }
 
+    func setCandidateTimeout(_ value: Int) {
+        candidateTimeout = value
+    }
+
     func refreshServerList() {
         guard let scriptURL = bundledPythonScriptURL else {
             updateStatus("Failed")
@@ -238,7 +248,7 @@ final class AppState: ObservableObject {
         let errorPipe = Pipe()
         process.currentDirectoryURL = repoRootURL
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["python3", scriptURL.path, "--list-country-stats"]
+        process.arguments = buildCountryStatsArguments(scriptURL: scriptURL)
         process.environment = buildEnvironment(outputBaseDir: repoRootURL.path)
         process.standardOutput = outputPipe
         process.standardError = errorPipe
@@ -353,16 +363,46 @@ final class AppState: ObservableObject {
             countryCode: countryCode,
             countryName: countryName
         )
+        let runtimeService = self.runtimeService
+        let listedCount = countryAvailability[countryCode]?.totalCount ?? 0
+        let triedCount = min(listedCount > 0 ? listedCount : context.topCandidates, context.topCandidates)
+        let pythonArgsDescription = describePythonConnectArguments(context: context)
+        let baselineIPv4 = self.baselineIPv4
 
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 VPNRuntimeService.appendText("Background real connect started\n", toPath: context.launcherLogPath)
-                try self.runtimeService.prepareRuntimeDirectories()
-                let runtimeLogURL = self.runtimeService.makeRuntimeProcessLogURL(countryCode: countryCode)
-                try self.runtimeService.writePythonConnectRunScript(
+                try runtimeService.prepareRuntimeDirectories()
+                let runtimeLogURL = runtimeService.makeRuntimeProcessLogURL(countryCode: countryCode)
+                VPNRuntimeService.appendText(
+                    "country=\(countryCode) listedCandidates=\(listedCount)\n",
+                    toPath: context.launcherLogPath
+                )
+                VPNRuntimeService.appendText(
+                    "topCandidates=\(context.topCandidates)\n",
+                    toPath: context.launcherLogPath
+                )
+                VPNRuntimeService.appendText(
+                    "triedCandidates=\(triedCount)\n",
+                    toPath: context.launcherLogPath
+                )
+                VPNRuntimeService.appendText(
+                    "python args: \(pythonArgsDescription)\n",
+                    toPath: context.launcherLogPath
+                )
+                VPNRuntimeService.appendText(
+                    "openvpnPath=\(context.openvpnPath)\n",
+                    toPath: context.launcherLogPath
+                )
+                VPNRuntimeService.appendText(
+                    "environment VPNGATE_OPENVPN_PATH=\(context.openvpnPath)\n",
+                    toPath: context.launcherLogPath
+                )
+                try runtimeService.writePythonConnectRunScript(
                     scriptPath: context.scriptPath,
                     countryCode: countryCode,
                     topCandidates: context.topCandidates,
+                    candidateTimeout: context.candidateTimeout,
                     preferTCP443: context.preferTCP443,
                     preferUDP: context.preferUDP,
                     openvpnPath: context.openvpnPath,
@@ -370,10 +410,10 @@ final class AppState: ObservableObject {
                     logPath: runtimeLogURL.path
                 )
                 VPNRuntimeService.appendText("Runtime script written\n", toPath: context.launcherLogPath)
-                VPNRuntimeService.appendText("pid file path: \(self.runtimeService.pidURL.path)\n", toPath: context.launcherLogPath)
+                VPNRuntimeService.appendText("pid file path: \(runtimeService.pidURL.path)\n", toPath: context.launcherLogPath)
 
                 VPNRuntimeService.runAdminShellCommand(
-                    shellCommand: VPNRuntimeService.shellQuote(self.runtimeService.runScriptURL.path),
+                    shellCommand: VPNRuntimeService.shellQuote(runtimeService.runScriptURL.path),
                     launcherLogPath: context.launcherLogPath,
                     successLog: "Admin osascript returned\n",
                     failureLog: "Error if any: failed to start admin script\n"
@@ -388,7 +428,7 @@ final class AppState: ObservableObject {
                         self.startConnectionMonitor(
                             countryCode: countryCode,
                             countryName: countryName,
-                            preConnectIPv4: self.baselineIPv4,
+                            preConnectIPv4: baselineIPv4,
                             openvpnLogPath: runtimeLogURL.path
                         )
                     } else {
@@ -429,6 +469,7 @@ final class AppState: ObservableObject {
             runtimeGeneratedPath: runtimeService.generatedURL.path,
             openvpnPath: findOpenVPNBinary()?.path ?? "/opt/homebrew/sbin/openvpn",
             topCandidates: topCandidates,
+            candidateTimeout: candidateTimeout,
             preferTCP443: preferTCP443,
             preferUDP: preferUDP,
             launcherLogPath: launcherLogURL.path
@@ -524,7 +565,7 @@ final class AppState: ObservableObject {
             pendingCountryCode = nil
             pendingCountryName = nil
             isProcessRunning = false
-            updateStatus("Failed")
+            updateStatus(message)
             showAlert(title: "Connection failed", message: message)
             stopConnectionMonitor()
         case .logUpdated:
@@ -621,6 +662,8 @@ final class AppState: ObservableObject {
             context.countryCode,
             "--top",
             String(context.topCandidates),
+            "--candidate-timeout",
+            String(context.candidateTimeout),
         ]
         if includeConnect {
             arguments.append("--connect")
@@ -652,6 +695,17 @@ final class AppState: ObservableObject {
         environment["VPNGATE_OUTPUT_BASE_DIR"] = context.runtimeBasePath
         environment["VPNGATE_OPENVPN_PATH"] = context.openvpnPath
         return environment
+    }
+
+    private func buildCountryStatsArguments(scriptURL: URL) -> [String] {
+        var arguments = ["python3", scriptURL.path, "--list-country-stats"]
+        if preferTCP443 {
+            arguments.append("--prefer-tcp-443")
+        }
+        if preferUDP {
+            arguments.append("--prefer-udp")
+        }
+        return arguments
     }
 
     private func makePipeHandler() -> @Sendable (FileHandle) -> Void {
@@ -752,6 +806,10 @@ final class AppState: ObservableObject {
         appendText("Status update requested: \(newStatus)\n", to: launcherLogURL)
         statusMessage = newStatus
         appendText("Status update applied: \(newStatus)\n", to: launcherLogURL)
+    }
+
+    private func describePythonConnectArguments(context: RealConnectContext) -> String {
+        AppState.buildPythonArguments(context: context, includeConnect: true).joined(separator: " ")
     }
 
     private func parseCountryStats(_ output: String) -> [String: CountryAvailability] {
