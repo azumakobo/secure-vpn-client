@@ -1,0 +1,9 @@
+Place a bundled OpenVPN binary here in a later phase.
+
+Expected future layout:
+- Resources/openvpn/openvpn
+- Resources/openvpn/libssl.3.dylib
+- Resources/openvpn/libcrypto.3.dylib
+- Resources/openvpn/liblz4.1.dylib
+- Resources/openvpn/liblzo2.2.dylib
+- Resources/openvpn/libpkcs11-helper.1.dylib

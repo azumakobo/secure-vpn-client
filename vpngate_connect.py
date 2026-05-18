@@ -4,6 +4,7 @@ import base64
 import binascii
 import csv
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -91,6 +92,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="生成した .ovpn を使って openvpn を実行する",
     )
+    parser.add_argument(
+        "--openvpn-path",
+        help="openvpn 実行ファイルの明示パス。未指定時は PATH から探索する",
+    )
     return parser
 
 
@@ -100,6 +105,13 @@ def ensure_directories(base_dir: Path) -> tuple[Path, Path]:
     generated_dir.mkdir(exist_ok=True)
     logs_dir.mkdir(exist_ok=True)
     return generated_dir, logs_dir
+
+
+def resolve_base_dir(script_path: Path) -> Path:
+    override = os.environ.get("VPNGATE_OUTPUT_BASE_DIR", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
+    return script_path.resolve().parent
 
 
 def timestamp() -> str:
@@ -346,13 +358,24 @@ def print_candidates(candidates: Sequence[RankedServer], top_n: int) -> None:
         )
 
 
-def connect_openvpn(config_path: Path) -> int:
+def resolve_openvpn_path(openvpn_path_arg: Optional[str]) -> str:
+    explicit_path = openvpn_path_arg or os.environ.get("VPNGATE_OPENVPN_PATH", "").strip()
+    if explicit_path:
+        candidate = Path(explicit_path).expanduser()
+        if candidate.exists():
+            return str(candidate)
+        raise VpnGateError(f"指定された openvpn パスが見つかりません: {candidate}")
+
     openvpn_path = shutil.which("openvpn")
     if not openvpn_path:
         raise VpnGateError(
             "openvpn コマンドが見つかりません。READMEのHomebrew手順でインストールしてください。"
         )
+    return openvpn_path
 
+
+def connect_openvpn(config_path: Path, openvpn_path_arg: Optional[str]) -> int:
+    openvpn_path = resolve_openvpn_path(openvpn_path_arg)
     logging.info("Launching openvpn with config=%s", config_path.name)
     process = subprocess.run(
         [openvpn_path, "--config", str(config_path)],
@@ -364,6 +387,7 @@ def connect_openvpn(config_path: Path) -> int:
 def connect_with_failover(
     candidates: Sequence[RankedServer],
     generated_dir: Path,
+    openvpn_path_arg: Optional[str],
     initial_config: Optional[tuple[RankedServer, Path]] = None,
 ) -> tuple[Path, int]:
     last_error: Optional[VpnGateError] = None
@@ -374,7 +398,7 @@ def connect_with_failover(
         else:
             config_path = save_ovpn(candidate, generated_dir)
         try:
-            return_code = connect_openvpn(config_path)
+            return_code = connect_openvpn(config_path, openvpn_path_arg)
         except VpnGateError as exc:
             last_error = exc
             logging.warning("OpenVPN launch failed for host=%s", candidate.record.host_name)
@@ -408,7 +432,7 @@ def main() -> int:
 
     try:
         validate_args(args)
-        base_dir = Path(__file__).resolve().parent
+        base_dir = resolve_base_dir(Path(__file__))
         generated_dir, logs_dir = ensure_directories(base_dir)
         log_path = configure_logging(logs_dir)
 
@@ -439,6 +463,7 @@ def main() -> int:
             _, return_code = connect_with_failover(
                 candidates[: args.top],
                 generated_dir,
+                args.openvpn_path,
                 initial_config=(best_candidate, output_path),
             )
             if return_code != 0:

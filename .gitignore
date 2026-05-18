@@ -4,3 +4,5 @@ __pycache__/
 .DS_Store
 generated/*.ovpn
 logs/*.log
+mac-app/.build/
+mac-app/.swiftpm/
