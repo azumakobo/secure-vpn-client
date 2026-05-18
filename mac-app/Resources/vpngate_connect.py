@@ -96,6 +96,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--openvpn-path",
         help="openvpn 実行ファイルの明示パス。未指定時は PATH から探索する",
     )
+    parser.add_argument(
+        "--output-base-dir",
+        help="generated/ と logs/ を作る出力ベースディレクトリ。未指定時は環境変数またはスクリプト位置を使う",
+    )
     return parser
 
 
@@ -107,7 +111,9 @@ def ensure_directories(base_dir: Path) -> tuple[Path, Path]:
     return generated_dir, logs_dir
 
 
-def resolve_base_dir(script_path: Path) -> Path:
+def resolve_base_dir(script_path: Path, output_base_dir_arg: Optional[str]) -> Path:
+    if output_base_dir_arg:
+        return Path(output_base_dir_arg).expanduser().resolve()
     override = os.environ.get("VPNGATE_OUTPUT_BASE_DIR", "").strip()
     if override:
         return Path(override).expanduser().resolve()
@@ -335,7 +341,11 @@ def save_ovpn(server: RankedServer, generated_dir: Path) -> Path:
     output_path = build_unique_output_path(generated_dir, stem, ".ovpn")
     patched_config = patch_openvpn_compat_config(server.openvpn_config_text)
     output_path.write_text(patched_config, encoding="utf-8")
-    logging.info("Generated OpenVPN config for host=%s", server.record.host_name)
+    logging.info(
+        "Generated OpenVPN config for host=%s path=%s",
+        server.record.host_name,
+        output_path,
+    )
     return output_path
 
 
@@ -374,9 +384,27 @@ def resolve_openvpn_path(openvpn_path_arg: Optional[str]) -> str:
     return openvpn_path
 
 
+def validate_config_file_access(config_path: Path) -> None:
+    if not config_path.exists():
+        raise VpnGateError(f"OpenVPN設定ファイルが存在しません: {config_path}")
+    if not os.access(config_path, os.R_OK):
+        raise VpnGateError(f"OpenVPN設定ファイルを読み取れません: {config_path}")
+
+    stat_result = config_path.stat()
+    logging.info(
+        "Config file ready path=%s mode=%o size=%s uid=%s gid=%s",
+        config_path,
+        stat_result.st_mode & 0o777,
+        stat_result.st_size,
+        stat_result.st_uid,
+        stat_result.st_gid,
+    )
+
+
 def connect_openvpn(config_path: Path, openvpn_path_arg: Optional[str]) -> int:
     openvpn_path = resolve_openvpn_path(openvpn_path_arg)
-    logging.info("Launching openvpn with config=%s", config_path.name)
+    validate_config_file_access(config_path)
+    logging.info("Launching openvpn with config=%s", config_path)
     process = subprocess.run(
         [openvpn_path, "--config", str(config_path)],
         check=False,
@@ -432,7 +460,7 @@ def main() -> int:
 
     try:
         validate_args(args)
-        base_dir = resolve_base_dir(Path(__file__))
+        base_dir = resolve_base_dir(Path(__file__), args.output_base_dir)
         generated_dir, logs_dir = ensure_directories(base_dir)
         log_path = configure_logging(logs_dir)
 
