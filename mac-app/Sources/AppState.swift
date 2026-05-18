@@ -34,6 +34,19 @@ final class AppState: ObservableObject {
         bundledResourcesURL?.appendingPathComponent("vpngate_connect.py")
     }
 
+    func logAppStarted() {
+        try? FileManager.default.createDirectory(
+            at: logsDirectoryURL,
+            withIntermediateDirectories: true
+        )
+        let logURL = logsDirectoryURL.appendingPathComponent("swift_app_launcher.log")
+        appendText("VPNGateOneClick app started\n", to: logURL)
+    }
+
+    func disconnectIfNeededBeforeQuit() {
+        currentProcess?.terminate()
+    }
+
     func connect(countryCode: String) {
         guard currentProcess == nil else {
             statusMessage = "A process is already running."
@@ -293,6 +306,10 @@ final class AppState: ObservableObject {
         guard let logURL = currentLogFileURL else {
             return
         }
+        appendText(text, to: logURL)
+    }
+
+    private func appendText(_ text: String, to logURL: URL) {
         let data = Data(text.utf8)
         if FileManager.default.fileExists(atPath: logURL.path) {
             guard let handle = try? FileHandle(forWritingTo: logURL) else {
@@ -301,9 +318,9 @@ final class AppState: ObservableObject {
             defer { try? handle.close() }
             _ = try? handle.seekToEnd()
             try? handle.write(contentsOf: data)
-        } else {
-            try? data.write(to: logURL)
+            return
         }
+        try? data.write(to: logURL)
     }
 
     private func shellQuote(_ text: String) -> String {

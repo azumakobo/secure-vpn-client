@@ -1,59 +1,110 @@
+import AppKit
 import SwiftUI
 
 @main
 struct VPNGateOneClickApp: App {
-    @StateObject private var appState = AppState()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        MenuBarExtra("VPNGateOneClick", systemImage: "lock.shield") {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Mode: \(appState.dryRun ? "Dry Run" : "Connect")")
-                Text("Status: \(appState.statusMessage)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(3)
-                if let lastIPv4 = appState.lastIPv4 {
-                    Text("IPv4: \(lastIPv4)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(.bottom, 4)
-
-            Divider()
-
-            Button("Connect Japan") {
-                appState.connect(countryCode: "JP")
-            }
-            .disabled(appState.isProcessRunning)
-
-            Button("Connect United States") {
-                appState.connect(countryCode: "US")
-            }
-            .disabled(appState.isProcessRunning)
-
-            Button("Disconnect") {
-                appState.disconnect()
-            }
-            .disabled(!appState.isProcessRunning)
-
-            Button("Check IPv4") {
-                appState.checkIPv4()
-            }
-
-            Button("Open Logs Folder") {
-                appState.openLogsFolder()
-            }
-
-            Toggle("Dry Run Mode", isOn: $appState.dryRun)
-                .disabled(appState.isProcessRunning)
-
-            Divider()
-
-            Button("Quit") {
-                NSApplication.shared.terminate(nil)
-            }
+        Settings {
+            EmptyView()
         }
-        .menuBarExtraStyle(.window)
+    }
+}
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let appState = AppState()
+    private var statusItem: NSStatusItem?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        appState.logAppStarted()
+        setupStatusItem()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        appState.disconnectIfNeededBeforeQuit()
+    }
+
+    private func setupStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.title = "VPN"
+        item.button?.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
+        item.menu = makeMenu()
+        statusItem = item
+    }
+
+    private func makeMenu() -> NSMenu {
+        let menu = NSMenu()
+
+        let titleItem = NSMenuItem(title: "VPNGate OneClick", action: nil, keyEquivalent: "")
+        titleItem.isEnabled = false
+        menu.addItem(titleItem)
+
+        menu.addItem(.separator())
+
+        menu.addItem(
+            withTitle: "Connect Japan",
+            action: #selector(connectJapan),
+            keyEquivalent: ""
+        ).target = self
+
+        menu.addItem(
+            withTitle: "Connect United States",
+            action: #selector(connectUnitedStates),
+            keyEquivalent: ""
+        ).target = self
+
+        menu.addItem(
+            withTitle: "Check IPv4",
+            action: #selector(checkIPv4),
+            keyEquivalent: ""
+        ).target = self
+
+        let dryRunItem = NSMenuItem(
+            title: "Dry Run Mode",
+            action: #selector(toggleDryRunMode),
+            keyEquivalent: ""
+        )
+        dryRunItem.target = self
+        dryRunItem.state = appState.dryRun ? .on : .off
+        menu.addItem(dryRunItem)
+
+        menu.addItem(.separator())
+
+        menu.addItem(
+            withTitle: "Quit",
+            action: #selector(quitApp),
+            keyEquivalent: "q"
+        ).target = self
+
+        return menu
+    }
+
+    @objc
+    private func connectJapan() {
+        appState.connect(countryCode: "JP")
+    }
+
+    @objc
+    private func connectUnitedStates() {
+        appState.connect(countryCode: "US")
+    }
+
+    @objc
+    private func checkIPv4() {
+        appState.checkIPv4()
+    }
+
+    @objc
+    private func toggleDryRunMode(_ sender: NSMenuItem) {
+        appState.dryRun.toggle()
+        sender.state = appState.dryRun ? .on : .off
+    }
+
+    @objc
+    private func quitApp() {
+        NSApplication.shared.terminate(nil)
     }
 }
