@@ -74,11 +74,13 @@ final class AppState: ObservableObject {
 
     func connect(countryCode: String) {
         guard currentProcess == nil else {
-            statusMessage = "A process is already running."
+            statusMessage = "Failed"
+            showAlert(title: "Connection failed", message: "A process is already running.")
             return
         }
         guard let scriptURL = bundledPythonScriptURL else {
-            statusMessage = "Bundled Python script is missing."
+            statusMessage = "Failed"
+            showAlert(title: "Connection failed", message: "Bundled Python script is missing.")
             return
         }
 
@@ -104,17 +106,17 @@ final class AppState: ObservableObject {
             try process.run()
             currentProcess = process
             isProcessRunning = true
-            statusMessage = dryRun
-                ? "Dry-run started for \(countryCode)"
-                : "Connecting... Check logs."
+            statusMessage = dryRun ? "Generating config..." : "Connecting..."
         } catch {
-            statusMessage = "Failed to start Python engine: \(error.localizedDescription)"
+            statusMessage = "Failed"
+            showAlert(title: "Connection failed", message: "Open Latest Log for details.")
         }
     }
 
     func disconnect() {
         let launcherLogURL = logsDirectoryURL.appendingPathComponent("swift_app_launcher.log")
         appendText("Disconnect clicked\n", to: launcherLogURL)
+        statusMessage = "Disconnecting..."
 
         if let process = currentProcess {
             process.terminate()
@@ -162,6 +164,20 @@ final class AppState: ObservableObject {
             withIntermediateDirectories: true
         )
         NSWorkspace.shared.open(logsDirectoryURL)
+    }
+
+    func openLatestLog() {
+        let candidates = [
+            currentLogFileURL,
+            latestLog(in: runtimeLogsURL),
+            latestLog(in: logsDirectoryURL),
+        ].compactMap { $0 }
+
+        guard let target = candidates.first else {
+            showAlert(title: "No Log Found", message: "No log file is available yet.")
+            return
+        }
+        NSWorkspace.shared.open(target)
     }
 
     func findOpenVPNBinary() -> URL? {
@@ -289,14 +305,14 @@ final class AppState: ObservableObject {
                 Task { @MainActor in
                     if process.terminationStatus == 0 {
                         self.appendText("Stop command finished\n", to: logURL)
-                        self.statusMessage = "Disconnected / Stop command sent"
+                        self.statusMessage = "Disconnected"
                         self.showAlert(
                             title: "Disconnected",
                             message: "Stop command sent"
                         )
                     } else {
                         self.appendText("Stop command failed\n", to: logURL)
-                        self.statusMessage = "Failed to stop openvpn"
+                        self.statusMessage = "Failed"
                         self.showAlert(
                             title: "Disconnect Failed",
                             message: "Failed to stop openvpn"
@@ -306,7 +322,7 @@ final class AppState: ObservableObject {
             } catch {
                 Task { @MainActor in
                     self.appendText("Stop command failed\n", to: logURL)
-                    self.statusMessage = "Failed to stop openvpn"
+                    self.statusMessage = "Failed"
                     self.showAlert(
                         title: "Disconnect Failed",
                         message: "Failed to stop openvpn"
@@ -359,13 +375,7 @@ final class AppState: ObservableObject {
         recentOutput += text
         let lines = recentOutput.split(separator: "\n", omittingEmptySubsequences: false)
         recentOutput = lines.suffix(12).joined(separator: "\n")
-        if let lastLine = recentOutput
-            .split(separator: "\n", omittingEmptySubsequences: true)
-            .last?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !lastLine.isEmpty {
-            statusMessage = lastLine
-        }
+        detectStatusSignals(in: text)
     }
 
     private func handleProcessTermination(_ process: Process) {
@@ -374,15 +384,17 @@ final class AppState: ObservableObject {
 
         if process.terminationReason == .exit, process.terminationStatus == 0 {
             if dryRun {
-                statusMessage = "Dry-run completed."
+                statusMessage = "Idle"
             } else {
-                // TODO: Detect "Initialization Sequence Completed" in log and show a real connected state.
-                statusMessage = "Connected? Check logs."
+                if statusMessage != "Connected" && statusMessage != "Disconnected" {
+                    statusMessage = "Idle"
+                }
             }
         } else if process.terminationReason == .uncaughtSignal {
             statusMessage = "Disconnected"
         } else {
-            statusMessage = "Process exited with code \(process.terminationStatus)."
+            statusMessage = "Failed"
+            showAlert(title: "Connection failed", message: "Open Latest Log for details.")
         }
     }
 
@@ -422,6 +434,46 @@ final class AppState: ObservableObject {
         alert.informativeText = message
         alert.alertStyle = .informational
         alert.runModal()
+    }
+
+    private func detectStatusSignals(in text: String) {
+        if text.contains("Initialization Sequence Completed") {
+            statusMessage = "Connected"
+            showAlert(
+                title: "Connected",
+                message: "Connected. Check IPv4 with curl -4 if needed."
+            )
+            return
+        }
+
+        if text.contains("SIGTERM received") {
+            statusMessage = "Disconnected"
+            return
+        }
+
+        if text.localizedCaseInsensitiveContains("error")
+            || text.localizedCaseInsensitiveContains("failed") {
+            statusMessage = "Failed"
+        }
+    }
+
+    private func latestLog(in directory: URL) -> URL? {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+
+        return urls
+            .filter { $0.pathExtension == "log" }
+            .sorted {
+                let lhs = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let rhs = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return lhs > rhs
+            }
+            .first
     }
 
     private func shellQuote(_ text: String) -> String {

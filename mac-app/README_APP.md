@@ -40,9 +40,14 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - `Connect United States`
 - `Disconnect`
 - `Check IPv4`
+- `Open Latest Log`
 - `Open Logs Folder`
 - `Dry Run Mode`
 - `Quit`
+
+`Connect Japan` / `Connect United States` にはチェックマークを付けません。  
+接続状態はメニュー先頭の `Status:` 行で確認します。  
+`Dry Run Mode` だけはチェックマークで ON/OFF を示します。
 
 ## Python エンジン連携
 

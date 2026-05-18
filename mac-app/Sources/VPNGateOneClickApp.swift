@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 @main
@@ -16,6 +17,8 @@ struct VPNGateOneClickApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let appState = AppState()
     private var statusItem: NSStatusItem?
+    private var statusMenuItem: NSMenuItem?
+    private var statusObserver: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -33,6 +36,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
         item.menu = makeMenu()
         statusItem = item
+        statusObserver = appState.$statusMessage.sink { [weak self] message in
+            self?.statusMenuItem?.title = "Status: \(message)"
+        }
     }
 
     private func makeMenu() -> NSMenu {
@@ -41,6 +47,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let titleItem = NSMenuItem(title: "VPNGate OneClick", action: nil, keyEquivalent: "")
         titleItem.isEnabled = false
         menu.addItem(titleItem)
+
+        let statusItem = NSMenuItem(title: "Status: \(appState.statusMessage)", action: nil, keyEquivalent: "")
+        statusItem.isEnabled = false
+        menu.addItem(statusItem)
+        self.statusMenuItem = statusItem
 
         menu.addItem(.separator())
 
@@ -65,6 +76,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(
             withTitle: "Check IPv4",
             action: #selector(checkIPv4),
+            keyEquivalent: ""
+        ).target = self
+
+        menu.addItem(
+            withTitle: "Open Latest Log",
+            action: #selector(openLatestLog),
             keyEquivalent: ""
         ).target = self
 
@@ -101,6 +118,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc
     private func checkIPv4() {
         appState.checkIPv4()
+    }
+
+    @objc
+    private func openLatestLog() {
+        appState.openLatestLog()
     }
 
     @objc
