@@ -57,6 +57,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ).target = self
 
         menu.addItem(
+            withTitle: "Disconnect",
+            action: #selector(disconnect),
+            keyEquivalent: ""
+        ).target = self
+
+        menu.addItem(
             withTitle: "Check IPv4",
             action: #selector(checkIPv4),
             keyEquivalent: ""
@@ -95,6 +101,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc
     private func checkIPv4() {
         appState.checkIPv4()
+    }
+
+    @objc
+    private func disconnect() {
+        appState.disconnect()
     }
 
     @objc

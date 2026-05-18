@@ -98,13 +98,17 @@ final class AppState: ObservableObject {
     }
 
     func disconnect() {
-        guard let process = currentProcess else {
-            statusMessage = "No running process."
-            return
+        let launcherLogURL = logsDirectoryURL.appendingPathComponent("swift_app_launcher.log")
+        appendText("Disconnect clicked\n", to: launcherLogURL)
+
+        if let process = currentProcess {
+            process.terminate()
+            currentProcess = nil
+            isProcessRunning = false
         }
-        // TODO: Replace this with a privileged helper that can terminate the real OpenVPN child process reliably.
-        process.terminate()
-        statusMessage = "Disconnected"
+
+        appendText("Attempting to stop openvpn\n", to: launcherLogURL)
+        runStopOpenVPNCommand(logURL: launcherLogURL)
     }
 
     func checkIPv4() {
@@ -251,6 +255,50 @@ final class AppState: ObservableObject {
         return "do shell script \(appleScriptStringLiteral(shellCommand)) with administrator privileges"
     }
 
+    private func runStopOpenVPNCommand(logURL: URL) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = [
+            "-e",
+            "do shell script \"pkill openvpn\" with administrator privileges",
+        ]
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try process.run()
+                process.waitUntilExit()
+                Task { @MainActor in
+                    if process.terminationStatus == 0 {
+                        self.appendText("Stop command finished\n", to: logURL)
+                        self.statusMessage = "Disconnected / Stop command sent"
+                        self.showAlert(
+                            title: "Disconnected",
+                            message: "Stop command sent"
+                        )
+                    } else {
+                        self.appendText("Stop command failed\n", to: logURL)
+                        self.statusMessage = "Failed to stop openvpn"
+                        self.showAlert(
+                            title: "Disconnect Failed",
+                            message: "Failed to stop openvpn"
+                        )
+                    }
+                }
+            } catch {
+                Task { @MainActor in
+                    self.appendText("Stop command failed\n", to: logURL)
+                    self.statusMessage = "Failed to stop openvpn"
+                    self.showAlert(
+                        title: "Disconnect Failed",
+                        message: "Failed to stop openvpn"
+                    )
+                }
+            }
+        }
+    }
+
     private func buildEnvironment() -> [String: String] {
         var environment = ProcessInfo.processInfo.environment
         environment["PYTHONUNBUFFERED"] = "1"
@@ -334,6 +382,14 @@ final class AppState: ObservableObject {
             return
         }
         try? data.write(to: logURL)
+    }
+
+    private func showAlert(title: String, message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = .informational
+        alert.runModal()
     }
 
     private func shellQuote(_ text: String) -> String {
