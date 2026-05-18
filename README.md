@@ -78,6 +78,14 @@ sudo python3 vpngate_connect.py --country US --connect
 `--connect` を明示指定しない限り、接続は行いません。`--dry-run` は明示用オプションで、現状のデフォルト動作と同等です。
 実接続前に、生成された `.ovpn` の内容を確認してください。
 
+## 接続確認
+
+- OpenVPN ログに `Initialization Sequence Completed` が出れば、OpenVPN 接続成功と判断できます。
+- VPN 側の IPv4 を厳密に確認する場合は、`curl -4 https://ifconfig.me` を使ってください。
+- 通常の `curl https://ifconfig.me` では IPv6 アドレスが返る場合があります。
+- IPv4 の疎通確認をVPN経由に限定したい場合は、`curl -4` を使って確認してください。
+- 実測では、JP サーバー接続時に `curl -4 https://ifconfig.me` が VPN Gate 側 IPv4 を返し、OpenVPN 接続成功を確認できました。
+
 ## 保存先
 
 - 生成された OpenVPN 設定: `generated/*.ovpn`
@@ -106,3 +114,9 @@ sudo python3 vpngate_connect.py --country US --connect
 - 現段階ではGUIやメニューバーアプリは未実装です。
 - `--connect` 実行時の自動再接続制御は最小限で、候補切替の土台だけを実装しています。
 - 接続成功判定は `openvpn` の終了コードに依存します。
+- IPv6 通信は VPN を通らず、そのまま外部へ出る可能性があります。
+
+## 今後の検討項目
+
+- IPv6 無効化オプションの追加
+- IPv6 リーク警告機能の追加
