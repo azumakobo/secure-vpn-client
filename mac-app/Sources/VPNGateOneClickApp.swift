@@ -32,18 +32,21 @@ struct VPNGateOneClickApp: App {
             }
             .disabled(appState.isProcessRunning)
 
-            Button("Check IPv4") {
-                appState.checkIPv4()
-            }
-
             Button("Disconnect") {
                 appState.disconnect()
             }
             .disabled(!appState.isProcessRunning)
 
+            Button("Check IPv4") {
+                appState.checkIPv4()
+            }
+
             Button("Open Logs Folder") {
                 appState.openLogsFolder()
             }
+
+            Toggle("Dry Run Mode", isOn: $appState.dryRun)
+                .disabled(appState.isProcessRunning)
 
             Divider()
 

@@ -16,7 +16,8 @@ Phase 1 のローカル開発版として、Swift 製のメニューバーアプ
 - アプリ名: `VPNGateOneClick`
 - Swift Package ベース
 - `dryRun = true` がデフォルト
-- そのため初期実装では `.ovpn` 生成までを行い、`--connect` は実行しない
+- `Dry Run Mode` をオフにすると real-connect モードの実行設計になる
+- 現段階では bundled openvpn ではなく system openvpn を使う
 
 ## フォルダ構成
 
@@ -37,9 +38,10 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 
 - `Connect Japan`
 - `Connect United States`
-- `Check IPv4`
 - `Disconnect`
+- `Check IPv4`
 - `Open Logs Folder`
+- `Dry Run Mode`
 - `Quit`
 
 ## Python エンジン連携
@@ -47,6 +49,14 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - バンドル内の `Resources/vpngate_connect.py` を呼び出します。
 - 出力先は環境変数 `VPNGATE_OUTPUT_BASE_DIR` でリポジトリ直下へ固定します。
 - 将来の OpenVPN 同梱に備え、`--openvpn-path` と `VPNGATE_OPENVPN_PATH` を Python 側で受け取れるようにしています。
+- real-connect では `osascript` の `do shell script ... with administrator privileges` を使う暫定実装です。
+- real-connect では macOS の管理者パスワード入力が必要です。
+
+想定コマンド:
+
+```bash
+python3 vpngate_connect.py --country JP --top 3 --connect --openvpn-path /opt/homebrew/sbin/openvpn
+```
 
 ## OpenVPN 探索順
 
@@ -77,9 +87,18 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - VPN Gate にはログ保存ポリシーがあるため、機密通信には向きません。
 - IPv6 通信は VPN を通らず外へ出る可能性があります。
 - VPN 経由確認は `curl -4 https://ifconfig.me` を優先してください。
+- `osascript` 方式は開発初期の暫定実装で、正式配布向けの権限昇格設計ではありません。
 
 ## 制限
 
 - Apple Silicon 前提です。Intel Mac 対応は後回しです。
 - 現段階では署名、notarization、DMG 化は未実装です。
 - `xcodebuild` はフル Xcode が選択されている前提です。この環境では Command Line Tools が active のため、`xcodebuild -list` / `xcodebuild build` は未確認の可能性があります。
+- real-connect 中の `Disconnect` は `osascript` / 管理者権限側の子プロセスまで完全には停止できない可能性があります。
+- `Disconnect` が完全でない場合は、OpenVPN 実行中の Terminal / プロセスを手動終了する必要があります。
+
+## 今後の課題
+
+- `Initialization Sequence Completed` を検出して UI 上で接続済み表示に切り替える
+- `osascript` ではなく privileged helper tool ベースに移行する
+- 正式配布向けに署名、公証、DMG 化を組み込む

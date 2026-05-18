@@ -11,6 +11,7 @@ final class AppState: ObservableObject {
 
     private var currentProcess: Process?
     private var recentOutput = ""
+    private var currentLogFileURL: URL?
 
     private let sourceFileURL = URL(fileURLWithPath: #filePath)
 
@@ -43,35 +44,28 @@ final class AppState: ObservableObject {
             return
         }
 
+        try? FileManager.default.createDirectory(
+            at: logsDirectoryURL,
+            withIntermediateDirectories: true
+        )
+        currentLogFileURL = makeAppLogFileURL(countryCode: countryCode)
+        recentOutput = ""
+
         let process = Process()
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = buildPythonArguments(scriptURL: scriptURL, countryCode: countryCode)
-        process.environment = buildEnvironment()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
         process.currentDirectoryURL = repoRootURL
-
-        stdoutPipe.fileHandleForReading.readabilityHandler = makePipeHandler()
-        stderrPipe.fileHandleForReading.readabilityHandler = makePipeHandler()
-
-        process.terminationHandler = { [weak self] process in
-            stdoutPipe.fileHandleForReading.readabilityHandler = nil
-            stderrPipe.fileHandleForReading.readabilityHandler = nil
-            Task { @MainActor in
-                self?.handleProcessTermination(process)
-            }
-        }
+        configureProcess(
+            process,
+            scriptURL: scriptURL,
+            countryCode: countryCode
+        )
 
         do {
             try process.run()
             currentProcess = process
             isProcessRunning = true
             statusMessage = dryRun
-                ? "Started dry-run for \(countryCode)"
-                : "Started connect for \(countryCode)"
+                ? "Dry-run started for \(countryCode)"
+                : "Connecting... Check logs."
         } catch {
             statusMessage = "Failed to start Python engine: \(error.localizedDescription)"
         }
@@ -82,8 +76,9 @@ final class AppState: ObservableObject {
             statusMessage = "No running process."
             return
         }
+        // TODO: Replace this with a privileged helper that can terminate the real OpenVPN child process reliably.
         process.terminate()
-        statusMessage = "Stopping process..."
+        statusMessage = "Disconnected"
     }
 
     func checkIPv4() {
@@ -141,7 +136,56 @@ final class AppState: ObservableObject {
         return nil
     }
 
-    private func buildPythonArguments(scriptURL: URL, countryCode: String) -> [String] {
+    private func configureProcess(_ process: Process, scriptURL: URL, countryCode: String) {
+        if dryRun {
+            let stdoutPipe = Pipe()
+            let stderrPipe = Pipe()
+
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = buildDryRunArguments(scriptURL: scriptURL, countryCode: countryCode)
+            process.environment = buildEnvironment()
+            process.standardOutput = stdoutPipe
+            process.standardError = stderrPipe
+
+            stdoutPipe.fileHandleForReading.readabilityHandler = makePipeHandler()
+            stderrPipe.fileHandleForReading.readabilityHandler = makePipeHandler()
+
+            process.terminationHandler = { [weak self] process in
+                stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                stderrPipe.fileHandleForReading.readabilityHandler = nil
+                Task { @MainActor in
+                    self?.handleProcessTermination(process)
+                }
+            }
+            return
+        }
+
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", buildAppleScriptCommand(scriptURL: scriptURL, countryCode: countryCode)]
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+
+        if let stdoutPipe = process.standardOutput as? Pipe {
+            stdoutPipe.fileHandleForReading.readabilityHandler = makePipeHandler()
+        }
+        if let stderrPipe = process.standardError as? Pipe {
+            stderrPipe.fileHandleForReading.readabilityHandler = makePipeHandler()
+        }
+
+        process.terminationHandler = { [weak self] process in
+            if let stdoutPipe = process.standardOutput as? Pipe {
+                stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            }
+            if let stderrPipe = process.standardError as? Pipe {
+                stderrPipe.fileHandleForReading.readabilityHandler = nil
+            }
+            Task { @MainActor in
+                self?.handleProcessTermination(process)
+            }
+        }
+    }
+
+    private func buildDryRunArguments(scriptURL: URL, countryCode: String) -> [String] {
         var arguments = [
             "python3",
             scriptURL.path,
@@ -151,15 +195,34 @@ final class AppState: ObservableObject {
             "3",
         ]
 
-        if !dryRun {
-            arguments.append("--connect")
-        }
-
         if let openvpnURL = findOpenVPNBinary() {
             arguments.append(contentsOf: ["--openvpn-path", openvpnURL.path])
         }
 
         return arguments
+    }
+
+    private func buildRealConnectShellCommand(scriptURL: URL, countryCode: String) -> String {
+        let openvpnPath = findOpenVPNBinary()?.path ?? "/opt/homebrew/sbin/openvpn"
+        let logPath = currentLogFileURL?.path ?? logsDirectoryURL.appendingPathComponent("swift-app.log").path
+        let arguments = [
+            "python3",
+            scriptURL.path,
+            "--country",
+            countryCode,
+            "--top",
+            "3",
+            "--connect",
+            "--openvpn-path",
+            openvpnPath,
+        ]
+        let command = arguments.map(shellQuote).joined(separator: " ")
+        return "cd \(shellQuote(repoRootURL.path)) && VPNGATE_OUTPUT_BASE_DIR=\(shellQuote(repoRootURL.path)) VPNGATE_OPENVPN_PATH=\(shellQuote(openvpnPath)) PYTHONUNBUFFERED=1 \(command) >> \(shellQuote(logPath)) 2>&1"
+    }
+
+    private func buildAppleScriptCommand(scriptURL: URL, countryCode: String) -> String {
+        let shellCommand = buildRealConnectShellCommand(scriptURL: scriptURL, countryCode: countryCode)
+        return "do shell script \(appleScriptStringLiteral(shellCommand)) with administrator privileges"
     }
 
     private func buildEnvironment() -> [String: String] {
@@ -180,6 +243,7 @@ final class AppState: ObservableObject {
             }
             let text = String(decoding: data, as: UTF8.self)
             Task { @MainActor in
+                self?.appendToCurrentLog(text)
                 self?.appendRecentOutput(text)
             }
         }
@@ -203,11 +267,53 @@ final class AppState: ObservableObject {
         isProcessRunning = false
 
         if process.terminationReason == .exit, process.terminationStatus == 0 {
-            statusMessage = dryRun ? "Dry-run completed." : "Process exited normally."
+            if dryRun {
+                statusMessage = "Dry-run completed."
+            } else {
+                // TODO: Detect "Initialization Sequence Completed" in log and show a real connected state.
+                statusMessage = "Connected? Check logs."
+            }
         } else if process.terminationReason == .uncaughtSignal {
-            statusMessage = "Process terminated by signal."
+            statusMessage = "Disconnected"
         } else {
             statusMessage = "Process exited with code \(process.terminationStatus)."
         }
+    }
+
+    private func makeAppLogFileURL(countryCode: String) -> URL {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd_HHmmss"
+        let timestamp = formatter.string(from: Date())
+        return logsDirectoryURL.appendingPathComponent(
+            "swift_app_\(countryCode)_\(timestamp).log"
+        )
+    }
+
+    private func appendToCurrentLog(_ text: String) {
+        guard let logURL = currentLogFileURL else {
+            return
+        }
+        let data = Data(text.utf8)
+        if FileManager.default.fileExists(atPath: logURL.path) {
+            guard let handle = try? FileHandle(forWritingTo: logURL) else {
+                return
+            }
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+        } else {
+            try? data.write(to: logURL)
+        }
+    }
+
+    private func shellQuote(_ text: String) -> String {
+        "'" + text.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
+    }
+
+    private func appleScriptStringLiteral(_ text: String) -> String {
+        let escaped = text
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        return "\"\(escaped)\""
     }
 }
