@@ -110,6 +110,7 @@ python3 vpngate_connect.py --country JP --top 3 --connect --openvpn-path /opt/ho
 - `Disconnect` が完全でない場合は、OpenVPN 実行中の Terminal / プロセスを手動終了する必要があります。
 - 開発版の `Disconnect` は `pkill openvpn` を管理者権限で実行します。
 - この方式では、他の OpenVPN 接続もまとめて止める可能性があります。
+- real-connect 時の接続プロセス監視は開発版の暫定実装で、`osascript` とログ監視の制限があります。
 
 ## 今後の課題
 

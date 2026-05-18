@@ -22,7 +22,16 @@ struct VPNGateOneClickApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let appState = AppState()
     private var statusItem: NSStatusItem?
-    private var observer: AnyCancellable?
+    private var cancellables = Set<AnyCancellable>()
+
+    private var menu: NSMenu?
+    private var statusMenuItem: NSMenuItem?
+    private var ipv4MenuItem: NSMenuItem?
+    private var countryMenuItems: [String: NSMenuItem] = [:]
+    private var dryRunItem: NSMenuItem?
+    private var topCandidatesItem: NSMenuItem?
+    private var preferTCPItem: NSMenuItem?
+    private var preferUDPItem: NSMenuItem?
 
     private let countries = [
         CountryOption(name: "Japan", code: "JP"),
@@ -46,11 +55,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         appState.logAppStarted()
         setupStatusItem()
-        observer = appState.objectWillChange.sink { [weak self] in
-            DispatchQueue.main.async {
-                self?.rebuildMenu()
-            }
-        }
+        bindState()
+        applyMenuState()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -62,123 +68,155 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item.button?.title = "VPN"
         item.button?.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
         statusItem = item
-        rebuildMenu()
+        menu = buildMenu()
+        statusItem?.menu = menu
+        appState.logAppStarted()
+        logMenuRebuilt()
     }
 
-    private func rebuildMenu() {
-        statusItem?.menu = makeMenu()
-    }
-
-    private func makeMenu() -> NSMenu {
+    private func buildMenu() -> NSMenu {
         let menu = NSMenu()
 
         let titleItem = NSMenuItem(title: "VPNGate OneClick", action: nil, keyEquivalent: "")
         titleItem.isEnabled = false
         menu.addItem(titleItem)
 
-        let statusLine = NSMenuItem(title: "Status: \(appState.statusMessage)", action: nil, keyEquivalent: "")
-        statusLine.isEnabled = false
-        menu.addItem(statusLine)
+        let statusItem = NSMenuItem(title: "Status: \(appState.statusMessage)", action: nil, keyEquivalent: "")
+        statusItem.isEnabled = false
+        menu.addItem(statusItem)
+        statusMenuItem = statusItem
 
-        let ipLine = NSMenuItem(title: "Current IPv4: \(appState.currentIPv4)", action: nil, keyEquivalent: "")
-        ipLine.isEnabled = false
-        menu.addItem(ipLine)
+        let ipv4Item = NSMenuItem(title: "Current IPv4: \(appState.currentIPv4)", action: nil, keyEquivalent: "")
+        ipv4Item.isEnabled = false
+        menu.addItem(ipv4Item)
+        ipv4MenuItem = ipv4Item
 
         menu.addItem(.separator())
 
         for country in countries {
-            let isConnected = appState.connectedCountryCode == country.code
-            let title = isConnected
-                ? "\(country.name) — Disconnect"
-                : "\(country.name) — Connect"
             let item = NSMenuItem(
-                title: title,
+                title: country.name,
                 action: #selector(handleCountrySelection(_:)),
                 keyEquivalent: ""
             )
             item.target = self
             item.representedObject = country
-            item.state = isConnected ? .on : .off
+            countryMenuItems[country.code] = item
             menu.addItem(item)
         }
 
         menu.addItem(.separator())
 
-        menu.addItem(
-            withTitle: "Check IPv4",
-            action: #selector(checkIPv4),
-            keyEquivalent: ""
-        ).target = self
-
-        menu.addItem(
-            withTitle: "Open Latest Log",
-            action: #selector(openLatestLog),
-            keyEquivalent: ""
-        ).target = self
-
-        menu.addItem(
-            withTitle: "Open Logs Folder",
-            action: #selector(openLogsFolder),
-            keyEquivalent: ""
-        ).target = self
+        menu.addItem(withTitle: "Check IPv4", action: #selector(checkIPv4), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Open Latest Log", action: #selector(openLatestLog), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Open Logs Folder", action: #selector(openLogsFolder), keyEquivalent: "").target = self
 
         let settingsItem = NSMenuItem(title: "Settings...", action: nil, keyEquivalent: "")
-        settingsItem.submenu = makeSettingsMenu()
+        settingsItem.submenu = buildSettingsMenu()
         menu.addItem(settingsItem)
 
         menu.addItem(.separator())
-
-        menu.addItem(
-            withTitle: "Quit",
-            action: #selector(quitApp),
-            keyEquivalent: "q"
-        ).target = self
+        menu.addItem(withTitle: "Quit", action: #selector(quitApp), keyEquivalent: "q").target = self
 
         return menu
     }
 
-    private func makeSettingsMenu() -> NSMenu {
+    private func buildSettingsMenu() -> NSMenu {
         let menu = NSMenu()
 
-        let dryRunItem = NSMenuItem(
-            title: "Dry Run Mode",
-            action: #selector(toggleDryRunMode(_:)),
-            keyEquivalent: ""
-        )
-        dryRunItem.target = self
-        dryRunItem.state = appState.dryRun ? .on : .off
-        menu.addItem(dryRunItem)
+        let dryRun = NSMenuItem(title: "Dry Run Mode", action: #selector(toggleDryRunMode(_:)), keyEquivalent: "")
+        dryRun.target = self
+        dryRunItem = dryRun
+        menu.addItem(dryRun)
 
-        let topCandidatesItem = NSMenuItem(title: "Top Candidates: \(appState.topCandidates)", action: nil, keyEquivalent: "")
-        topCandidatesItem.isEnabled = false
-        menu.addItem(topCandidatesItem)
+        let topCandidates = NSMenuItem(title: "Top Candidates: \(appState.topCandidates)", action: nil, keyEquivalent: "")
+        topCandidates.isEnabled = false
+        topCandidatesItem = topCandidates
+        menu.addItem(topCandidates)
 
-        let preferTCPItem = NSMenuItem(
-            title: "Prefer TCP 443",
-            action: #selector(togglePreferTCP443(_:)),
-            keyEquivalent: ""
-        )
-        preferTCPItem.target = self
-        preferTCPItem.state = appState.preferTCP443 ? .on : .off
-        menu.addItem(preferTCPItem)
+        let tcp = NSMenuItem(title: "Prefer TCP 443", action: #selector(togglePreferTCP443(_:)), keyEquivalent: "")
+        tcp.target = self
+        preferTCPItem = tcp
+        menu.addItem(tcp)
 
-        let preferUDPItem = NSMenuItem(
-            title: "Prefer UDP",
-            action: #selector(togglePreferUDP(_:)),
-            keyEquivalent: ""
-        )
-        preferUDPItem.target = self
-        preferUDPItem.state = appState.preferUDP ? .on : .off
-        menu.addItem(preferUDPItem)
+        let udp = NSMenuItem(title: "Prefer UDP", action: #selector(togglePreferUDP(_:)), keyEquivalent: "")
+        udp.target = self
+        preferUDPItem = udp
+        menu.addItem(udp)
 
         return menu
+    }
+
+    private func bindState() {
+        appState.$statusMessage
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyMenuState() }
+            .store(in: &cancellables)
+        appState.$currentIPv4
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyMenuState() }
+            .store(in: &cancellables)
+        appState.$connectedCountryCode
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyMenuState() }
+            .store(in: &cancellables)
+        appState.$dryRun
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyMenuState() }
+            .store(in: &cancellables)
+        appState.$topCandidates
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyMenuState() }
+            .store(in: &cancellables)
+        appState.$preferTCP443
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyMenuState() }
+            .store(in: &cancellables)
+        appState.$preferUDP
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyMenuState() }
+            .store(in: &cancellables)
+    }
+
+    private func applyMenuState() {
+        statusMenuItem?.title = "Status: \(appState.statusMessage)"
+        ipv4MenuItem?.title = "Current IPv4: \(appState.currentIPv4)"
+        dryRunItem?.state = appState.dryRun ? .on : .off
+        topCandidatesItem?.title = "Top Candidates: \(appState.topCandidates)"
+        preferTCPItem?.state = appState.preferTCP443 ? .on : .off
+        preferUDPItem?.state = appState.preferUDP ? .on : .off
+
+        for country in countries {
+            guard let item = countryMenuItems[country.code] else { continue }
+            let isConnected = appState.connectedCountryCode == country.code
+            item.title = isConnected ? "\(country.name) — Disconnect" : "\(country.name) — Connect"
+            item.state = isConnected ? .on : .off
+        }
+        logMenuRebuilt()
+    }
+
+    private func logMenuRebuilt() {
+        let logLine = "Menu rebuilt\n"
+        let logURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("logs/swift_app_launcher.log")
+        let data = Data(logLine.utf8)
+        if FileManager.default.fileExists(atPath: logURL.path),
+           let handle = try? FileHandle(forWritingTo: logURL) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+            return
+        }
+        try? FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: logURL)
     }
 
     @objc
     private func handleCountrySelection(_ sender: NSMenuItem) {
-        guard let country = sender.representedObject as? CountryOption else {
-            return
-        }
+        guard let country = sender.representedObject as? CountryOption else { return }
 
         if appState.connectedCountryCode == country.code {
             appState.disconnect()
@@ -207,37 +245,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appState.connect(countryCode: country.code, countryName: country.name)
     }
 
-    @objc
-    private func checkIPv4() {
-        appState.checkIPv4()
-    }
-
-    @objc
-    private func openLatestLog() {
-        appState.openLatestLog()
-    }
-
-    @objc
-    private func openLogsFolder() {
-        appState.openLogsFolder()
-    }
+    @objc private func checkIPv4() { appState.checkIPv4() }
+    @objc private func openLatestLog() { appState.openLatestLog() }
+    @objc private func openLogsFolder() { appState.openLogsFolder() }
 
     @objc
     private func toggleDryRunMode(_ sender: NSMenuItem) {
         appState.dryRun.toggle()
-        sender.state = appState.dryRun ? .on : .off
+        applyMenuState()
     }
 
     @objc
     private func togglePreferTCP443(_ sender: NSMenuItem) {
         appState.setPreferTCP443(!appState.preferTCP443)
-        sender.state = appState.preferTCP443 ? .on : .off
+        applyMenuState()
     }
 
     @objc
     private func togglePreferUDP(_ sender: NSMenuItem) {
         appState.setPreferUDP(!appState.preferUDP)
-        sender.state = appState.preferUDP ? .on : .off
+        applyMenuState()
     }
 
     @objc
