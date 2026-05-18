@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+import argparse
+import base64
+import binascii
+import csv
+import logging
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Iterable, List, Optional, Sequence
+
+
+API_URL = "https://www.vpngate.net/api/iphone/"
+DEFAULT_TOP = 5
+REQUEST_TIMEOUT_SECONDS = 20
+
+
+class VpnGateError(Exception):
+    """Raised when a user-facing VPN Gate workflow error occurs."""
+
+
+@dataclass
+class ServerRecord:
+    host_name: str
+    ip: str
+    score: int
+    ping: int
+    speed: int
+    country_long: str
+    country_short: str
+    num_sessions: int
+    uptime: int
+    total_users: int
+    total_traffic: int
+    log_type: str
+    operator: str
+    message: str
+    openvpn_config_b64: str
+
+
+@dataclass
+class RankedServer:
+    record: ServerRecord
+    openvpn_config_text: str
+    supports_udp: bool
+    supports_tcp_443: bool
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "VPN Gate公式CSV APIからOpenVPN設定を取得し、"
+            ".ovpnファイルを generated/ に保存するCLIです。"
+        )
+    )
+    parser.add_argument("--country", help="対象国コード。例: US, JP")
+    parser.add_argument(
+        "--list-countries",
+        action="store_true",
+        help="利用可能な国コード一覧を表示する",
+    )
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=DEFAULT_TOP,
+        help=f"表示候補数。デフォルトは {DEFAULT_TOP}",
+    )
+    parser.add_argument(
+        "--prefer-tcp-443",
+        action="store_true",
+        help="TCP 443 を含むOpenVPN設定を優先する",
+    )
+    parser.add_argument(
+        "--prefer-udp",
+        action="store_true",
+        help="UDP を含むOpenVPN設定を優先する",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="接続せず、候補表示と .ovpn 生成まで行う",
+    )
+    parser.add_argument(
+        "--connect",
+        action="store_true",
+        help="生成した .ovpn を使って openvpn を実行する",
+    )
+    return parser
+
+
+def ensure_directories(base_dir: Path) -> tuple[Path, Path]:
+    generated_dir = base_dir / "generated"
+    logs_dir = base_dir / "logs"
+    generated_dir.mkdir(exist_ok=True)
+    logs_dir.mkdir(exist_ok=True)
+    return generated_dir, logs_dir
+
+
+def timestamp() -> str:
+    return datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+def configure_logging(logs_dir: Path) -> Path:
+    log_path = logs_dir / f"run_{timestamp()}.log"
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        handlers=[
+            logging.FileHandler(log_path, encoding="utf-8"),
+            logging.StreamHandler(sys.stderr),
+        ],
+    )
+    logging.info("VPN Gate CLI started")
+    return log_path
+
+
+def fetch_api_csv() -> str:
+    req = urllib.request.Request(
+        API_URL,
+        headers={"User-Agent": "vpngate-oneclick-academic-experiment/0.1"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+            payload = response.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        raise VpnGateError(
+            f"VPN Gate APIのHTTP応答が異常です: {exc.code} {exc.reason}"
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise VpnGateError(
+            f"VPN Gate APIへ接続できませんでした: {exc.reason}"
+        ) from exc
+
+    if not payload.strip():
+        raise VpnGateError("VPN Gate APIの応答が空でした。")
+    return payload
+
+
+def iter_csv_lines(payload: str) -> Iterable[str]:
+    for raw_line in payload.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("*"):
+            continue
+        if line == "#":
+            continue
+        yield line
+
+
+def parse_server_csv(payload: str) -> List[ServerRecord]:
+    lines = list(iter_csv_lines(payload))
+    if not lines:
+        raise VpnGateError("CSVに有効なデータ行がありませんでした。")
+
+    header = lines[0].lstrip("#")
+    reader = csv.DictReader([header, *lines[1:]])
+    records: List[ServerRecord] = []
+
+    for row in reader:
+        if not row:
+            continue
+        config_b64 = (row.get("OpenVPN_ConfigData_Base64") or "").strip()
+        if not config_b64:
+            continue
+
+        records.append(
+            ServerRecord(
+                host_name=(row.get("HostName") or "").strip(),
+                ip=(row.get("IP") or "").strip(),
+                score=parse_int(row.get("Score")),
+                ping=parse_int(row.get("Ping")),
+                speed=parse_int(row.get("Speed")),
+                country_long=(row.get("CountryLong") or "").strip(),
+                country_short=(row.get("CountryShort") or "").strip().upper(),
+                num_sessions=parse_int(row.get("NumVpnSessions")),
+                uptime=parse_int(row.get("Uptime")),
+                total_users=parse_int(row.get("TotalUsers")),
+                total_traffic=parse_int(row.get("TotalTraffic")),
+                log_type=(row.get("LogType") or "").strip(),
+                operator=(row.get("Operator") or "").strip(),
+                message=(row.get("Message") or "").strip(),
+                openvpn_config_b64=config_b64,
+            )
+        )
+
+    if not records:
+        raise VpnGateError("OpenVPN設定を含むサーバーがCSV内に見つかりませんでした。")
+    return records
+
+
+def parse_int(value: Optional[str]) -> int:
+    try:
+        return int((value or "0").strip())
+    except ValueError:
+        return 0
+
+
+def decode_openvpn_config(config_b64: str) -> str:
+    try:
+        decoded = base64.b64decode(config_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise VpnGateError("OpenVPN設定のBase64デコードに失敗しました。") from exc
+    return decoded.decode("utf-8", errors="replace")
+
+
+def has_sensitive_auth_directive(config_text: str) -> bool:
+    for raw_line in config_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if re.match(r"^auth-user-pass(\s+.+)?$", line):
+            return True
+        if line.lower().startswith("<auth-user-pass>"):
+            return True
+    return False
+
+
+def rank_servers(
+    records: Sequence[ServerRecord],
+    country_code: str,
+    prefer_tcp_443: bool,
+    prefer_udp: bool,
+) -> List[RankedServer]:
+    filtered = [r for r in records if r.country_short == country_code]
+    if not filtered:
+        raise VpnGateError(
+            f"国コード {country_code} に一致するOpenVPNサーバーが見つかりませんでした。"
+        )
+
+    ranked: List[RankedServer] = []
+    for record in filtered:
+        config_text = decode_openvpn_config(record.openvpn_config_b64)
+        if has_sensitive_auth_directive(config_text):
+            logging.warning(
+                "Skipped host=%s because config contains auth directives",
+                record.host_name,
+            )
+            continue
+        lower_text = config_text.lower()
+        supports_tcp_443 = "proto tcp" in lower_text and "remote " in lower_text and " 443" in lower_text
+        supports_udp = "proto udp" in lower_text
+        ranked.append(
+            RankedServer(
+                record=record,
+                openvpn_config_text=config_text,
+                supports_udp=supports_udp,
+                supports_tcp_443=supports_tcp_443,
+            )
+        )
+
+    if not ranked:
+        raise VpnGateError(
+            f"国コード {country_code} の候補は見つかりましたが、安全に扱えるOpenVPN設定がありませんでした。"
+        )
+
+    def sort_key(item: RankedServer) -> tuple[int, int, int, int]:
+        tcp_bonus = 1 if item.supports_tcp_443 else 0
+        udp_bonus = 1 if item.supports_udp else 0
+        if prefer_tcp_443 and not prefer_udp:
+            preference_score = tcp_bonus
+        elif prefer_udp and not prefer_tcp_443:
+            preference_score = udp_bonus
+        else:
+            preference_score = tcp_bonus + udp_bonus
+        return (
+            -preference_score,
+            item.record.ping if item.record.ping > 0 else 10**9,
+            -item.record.speed,
+            -item.record.score,
+        )
+
+    return sorted(ranked, key=sort_key)
+
+
+def list_countries(records: Sequence[ServerRecord]) -> List[tuple[str, str]]:
+    mapping = {}
+    for record in records:
+        if record.country_short and record.country_long:
+            mapping[record.country_short] = record.country_long
+    return sorted(mapping.items())
+
+
+def sanitize_filename(text: str) -> str:
+    return "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in text)
+
+
+def build_unique_output_path(generated_dir: Path, stem: str, suffix: str) -> Path:
+    output_path = generated_dir / f"{stem}{suffix}"
+    counter = 1
+    while output_path.exists():
+        output_path = generated_dir / f"{stem}_{counter}{suffix}"
+        counter += 1
+    return output_path
+
+
+def save_ovpn(server: RankedServer, generated_dir: Path) -> Path:
+    stem = (
+        f"{sanitize_filename(server.record.country_short)}_"
+        f"{sanitize_filename(server.record.host_name)}_"
+        f"{timestamp()}"
+    )
+    output_path = build_unique_output_path(generated_dir, stem, ".ovpn")
+    output_path.write_text(server.openvpn_config_text, encoding="utf-8")
+    logging.info("Generated OpenVPN config for host=%s", server.record.host_name)
+    return output_path
+
+
+def print_candidates(candidates: Sequence[RankedServer], top_n: int) -> None:
+    print(f"上位 {min(top_n, len(candidates))} 件の候補:")
+    for index, candidate in enumerate(candidates[:top_n], start=1):
+        transport = []
+        if candidate.supports_tcp_443:
+            transport.append("TCP443")
+        if candidate.supports_udp:
+            transport.append("UDP")
+        transport_label = ",".join(transport) if transport else "不明"
+        print(
+            f"{index}. {candidate.record.country_short} {candidate.record.country_long} "
+            f"{candidate.record.host_name} "
+            f"Ping={candidate.record.ping}ms "
+            f"Speed={candidate.record.speed} "
+            f"Score={candidate.record.score} "
+            f"Proto={transport_label}"
+        )
+
+
+def connect_openvpn(config_path: Path) -> int:
+    openvpn_path = shutil.which("openvpn")
+    if not openvpn_path:
+        raise VpnGateError(
+            "openvpn コマンドが見つかりません。READMEのHomebrew手順でインストールしてください。"
+        )
+
+    logging.info("Launching openvpn with config=%s", config_path.name)
+    process = subprocess.run(
+        [openvpn_path, "--config", str(config_path)],
+        check=False,
+    )
+    return process.returncode
+
+
+def connect_with_failover(
+    candidates: Sequence[RankedServer],
+    generated_dir: Path,
+    initial_config: Optional[tuple[RankedServer, Path]] = None,
+) -> tuple[Path, int]:
+    last_error: Optional[VpnGateError] = None
+    initial_host = initial_config[0].record.host_name if initial_config else None
+    for candidate in candidates:
+        if initial_config and candidate.record.host_name == initial_host:
+            config_path = initial_config[1]
+        else:
+            config_path = save_ovpn(candidate, generated_dir)
+        try:
+            return_code = connect_openvpn(config_path)
+        except VpnGateError as exc:
+            last_error = exc
+            logging.warning("OpenVPN launch failed for host=%s", candidate.record.host_name)
+            continue
+        if return_code == 0:
+            return config_path, return_code
+        logging.warning(
+            "OpenVPN exited with non-zero code=%s for host=%s",
+            return_code,
+            candidate.record.host_name,
+        )
+    if last_error:
+        raise last_error
+    raise VpnGateError("接続に失敗しました。別候補へ切り替えて再試行してください。")
+
+
+def validate_args(args: argparse.Namespace) -> None:
+    if args.prefer_tcp_443 and args.prefer_udp:
+        raise VpnGateError("--prefer-tcp-443 と --prefer-udp は同時指定できません。")
+    if args.top <= 0:
+        raise VpnGateError("--top には 1 以上の整数を指定してください。")
+    if not args.list_countries and not args.country:
+        raise VpnGateError("--country か --list-countries のどちらかを指定してください。")
+    if args.connect and args.list_countries:
+        raise VpnGateError("--list-countries と --connect は同時指定できません。")
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+
+    try:
+        validate_args(args)
+        base_dir = Path(__file__).resolve().parent
+        generated_dir, logs_dir = ensure_directories(base_dir)
+        log_path = configure_logging(logs_dir)
+
+        payload = fetch_api_csv()
+        records = parse_server_csv(payload)
+
+        if args.list_countries:
+            for code, name in list_countries(records):
+                print(f"{code}\t{name}")
+            print(f"\nログ: {log_path}")
+            return 0
+
+        country_code = args.country.strip().upper()
+        candidates = rank_servers(
+            records=records,
+            country_code=country_code,
+            prefer_tcp_443=args.prefer_tcp_443,
+            prefer_udp=args.prefer_udp,
+        )
+        print_candidates(candidates, args.top)
+
+        best_candidate = candidates[0]
+        output_path = save_ovpn(best_candidate, generated_dir)
+        print(f"\n生成した .ovpn: {output_path}")
+
+        if args.connect:
+            print("openvpn を実行します。必要に応じて sudo を使用してください。")
+            _, return_code = connect_with_failover(
+                candidates[: args.top],
+                generated_dir,
+                initial_config=(best_candidate, output_path),
+            )
+            if return_code != 0:
+                raise VpnGateError("openvpn の実行に失敗しました。別候補で再試行してください。")
+            print("openvpn の実行が正常終了しました。")
+        else:
+            print("\n接続は実行していません。デフォルト動作は dry-run 相当です。")
+
+        print(f"ログ: {log_path}")
+        return 0
+    except VpnGateError as exc:
+        print(f"エラー: {exc}", file=sys.stderr)
+        logging.error("VPN Gate workflow failed: %s", exc)
+        return 1
+    except KeyboardInterrupt:
+        print("中断されました。", file=sys.stderr)
+        logging.warning("Interrupted by user")
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

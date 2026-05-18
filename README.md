@@ -1,0 +1,107 @@
+# VPN Gate One-Click CLI
+
+VPN Gate Academic Experiment の公式CSV APIを使い、指定国の公開中継サーバー候補を取得して、OpenVPN用 `.ovpn` を自動生成する macOS 向け Python CLI です。  
+初期段階では接続エンジンを優先し、デフォルトでは接続せず `.ovpn` 生成まで行います。
+
+## 特徴
+
+- 公式CSV API `https://www.vpngate.net/api/iphone/` を使用
+- HTMLスクレイピングなし
+- `OpenVPN_ConfigData_Base64` をBase64デコードして `.ovpn` を生成
+- `CountryShort` による国コード絞り込み
+- `Ping` が小さく、`Speed` と `Score` が高い候補を優先
+- `--prefer-tcp-443` と `--prefer-udp` に対応
+- 生成ファイルは `generated/`、ログは `logs/` に timestamp 付きで保存
+- デフォルト動作は dry-run 相当
+
+## 必要環境
+
+- macOS
+- Python 3.9 以上
+- OpenVPN 実接続時のみ `openvpn` コマンド
+
+## OpenVPN の導入
+
+Homebrew を使う場合:
+
+```bash
+brew install openvpn
+```
+
+確認:
+
+```bash
+openvpn --version
+```
+
+macOS では `openvpn` 実行時に `sudo` が必要な場合があります。
+
+## 使い方
+
+利用可能な国コード一覧:
+
+```bash
+python3 vpngate_connect.py --list-countries
+```
+
+米国候補の取得と `.ovpn` 生成:
+
+```bash
+python3 vpngate_connect.py --country US
+```
+
+日本候補を10件表示:
+
+```bash
+python3 vpngate_connect.py --country JP --top 10
+```
+
+TCP 443 を優先:
+
+```bash
+python3 vpngate_connect.py --country US --prefer-tcp-443
+```
+
+UDP を優先:
+
+```bash
+python3 vpngate_connect.py --country US --prefer-udp
+```
+
+接続まで実行:
+
+```bash
+sudo python3 vpngate_connect.py --country US --connect
+```
+
+`--connect` を明示指定しない限り、接続は行いません。`--dry-run` は明示用オプションで、現状のデフォルト動作と同等です。
+実接続前に、生成された `.ovpn` の内容を確認してください。
+
+## 保存先
+
+- 生成された OpenVPN 設定: `generated/*.ovpn`
+- 実行ログ: `logs/run_YYYYMMDD_HHMMSS.log`
+
+既存ファイルは上書きせず、timestamp 付きファイル名で新規保存します。
+
+## 注意点
+
+- VPN Gate はボランティア提供サーバーなので、接続安定性にばらつきがあります。
+- VPN Gate にはログ保存ポリシーがあるため、機密情報の送受信には向きません。
+- 国や地域によっては、VPN利用に法的制限がある可能性があります。
+- 本ツールは合法的な接続確認、地域表示確認、研究・検証用途を想定しています。
+- 接続できない場合は、別候補へ切り替える必要があります。
+- macOS で `openvpn` 実行に `sudo` が必要な場合があります。
+
+## セキュリティ方針
+
+- パスワードや認証情報はコード内に保存しません。
+- 生成前に `auth-user-pass` などの認証ディレクティブを検査し、埋め込み認証情報を含む設定は保存対象から除外します。
+- `auth.txt` は現段階では自動生成しません。
+- ログには過剰な機密情報、IP確認結果、認証情報を保存しません。
+
+## 制限
+
+- 現段階ではGUIやメニューバーアプリは未実装です。
+- `--connect` 実行時の自動再接続制御は最小限で、候補切替の土台だけを実装しています。
+- 接続成功判定は `openvpn` の終了コードに依存します。

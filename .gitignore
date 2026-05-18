@@ -1,0 +1,6 @@
+__pycache__/
+.pycache/
+*.pyc
+.DS_Store
+generated/*.ovpn
+logs/*.log
