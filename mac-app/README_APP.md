@@ -51,6 +51,8 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - 将来の OpenVPN 同梱に備え、`--openvpn-path` と `VPNGATE_OPENVPN_PATH` を Python 側で受け取れるようにしています。
 - real-connect では `osascript` の `do shell script ... with administrator privileges` を使う暫定実装です。
 - real-connect では macOS の管理者パスワード入力が必要です。
+- real-connect 時は `/tmp/vpngate-oneclick-runtime` を出力先として使います。
+- 理由は、管理者権限で起動した OpenVPN が `Documents` 配下の `.ovpn` を読めない場合があるためです。
 
 想定コマンド:
 

@@ -26,6 +26,18 @@ final class AppState: ObservableObject {
         repoRootURL.appendingPathComponent("logs", isDirectory: true)
     }
 
+    private var runtimeBaseURL: URL {
+        URL(fileURLWithPath: "/tmp/vpngate-oneclick-runtime", isDirectory: true)
+    }
+
+    private var runtimeGeneratedURL: URL {
+        runtimeBaseURL.appendingPathComponent("generated", isDirectory: true)
+    }
+
+    private var runtimeLogsURL: URL {
+        runtimeBaseURL.appendingPathComponent("logs", isDirectory: true)
+    }
+
     private var bundledResourcesURL: URL? {
         let candidates = [
             Bundle.main.resourceURL?.appendingPathComponent("Resources", isDirectory: true),
@@ -79,6 +91,9 @@ final class AppState: ObservableObject {
 
         let process = Process()
         process.currentDirectoryURL = repoRootURL
+        if !dryRun {
+            prepareRuntimeDirectories()
+        }
         configureProcess(
             process,
             scriptURL: scriptURL,
@@ -245,9 +260,11 @@ final class AppState: ObservableObject {
             "--connect",
             "--openvpn-path",
             openvpnPath,
+            "--output-base-dir",
+            runtimeBaseURL.path,
         ]
         let command = arguments.map(shellQuote).joined(separator: " ")
-        return "cd \(shellQuote(repoRootURL.path)) && VPNGATE_OUTPUT_BASE_DIR=\(shellQuote(repoRootURL.path)) VPNGATE_OPENVPN_PATH=\(shellQuote(openvpnPath)) PYTHONUNBUFFERED=1 \(command) >> \(shellQuote(logPath)) 2>&1"
+        return "cd \(shellQuote(repoRootURL.path)) && VPNGATE_OUTPUT_BASE_DIR=\(shellQuote(runtimeBaseURL.path)) VPNGATE_OPENVPN_PATH=\(shellQuote(openvpnPath)) PYTHONUNBUFFERED=1 \(command) >> \(shellQuote(logPath)) 2>&1"
     }
 
     private func buildAppleScriptCommand(scriptURL: URL, countryCode: String) -> String {
@@ -307,6 +324,21 @@ final class AppState: ObservableObject {
             environment["VPNGATE_OPENVPN_PATH"] = openvpnURL.path
         }
         return environment
+    }
+
+    private func prepareRuntimeDirectories() {
+        try? FileManager.default.createDirectory(
+            at: runtimeGeneratedURL,
+            withIntermediateDirectories: true
+        )
+        try? FileManager.default.createDirectory(
+            at: runtimeLogsURL,
+            withIntermediateDirectories: true
+        )
+        appendText(
+            "Prepared runtime directory: \(runtimeBaseURL.path)\n",
+            to: logsDirectoryURL.appendingPathComponent("swift_app_launcher.log")
+        )
     }
 
     private func makePipeHandler() -> @Sendable (FileHandle) -> Void {
