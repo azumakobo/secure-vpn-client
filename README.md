@@ -35,6 +35,7 @@ openvpn --version
 ```
 
 macOS では `openvpn` 実行時に `sudo` が必要な場合があります。
+OpenVPN 2.5以降では、VPN Gate 側が `AES-128-CBC` を使うサーバーに対して `data-ciphers` 系の追記が必要になる場合があります。本ツールは `.ovpn` 生成時に互換設定を不足分だけ自動追加します。
 
 ## 使い方
 

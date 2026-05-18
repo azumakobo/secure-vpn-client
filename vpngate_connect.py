@@ -289,6 +289,22 @@ def sanitize_filename(text: str) -> str:
     return "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in text)
 
 
+def patch_openvpn_compat_config(config_text: str) -> str:
+    lines = config_text.splitlines()
+    normalized = [line.strip().lower() for line in lines]
+    has_data_ciphers = any(line.startswith("data-ciphers ") for line in normalized)
+    has_data_ciphers_fallback = any(
+        line.startswith("data-ciphers-fallback ") for line in normalized
+    )
+
+    patched_lines = list(lines)
+    if not has_data_ciphers:
+        patched_lines.append("data-ciphers DEFAULT:AES-128-CBC")
+    if not has_data_ciphers_fallback:
+        patched_lines.append("data-ciphers-fallback AES-128-CBC")
+    return "\n".join(patched_lines) + "\n"
+
+
 def build_unique_output_path(generated_dir: Path, stem: str, suffix: str) -> Path:
     output_path = generated_dir / f"{stem}{suffix}"
     counter = 1
@@ -305,7 +321,8 @@ def save_ovpn(server: RankedServer, generated_dir: Path) -> Path:
         f"{timestamp()}"
     )
     output_path = build_unique_output_path(generated_dir, stem, ".ovpn")
-    output_path.write_text(server.openvpn_config_text, encoding="utf-8")
+    patched_config = patch_openvpn_compat_config(server.openvpn_config_text)
+    output_path.write_text(patched_config, encoding="utf-8")
     logging.info("Generated OpenVPN config for host=%s", server.record.host_name)
     return output_path
 
