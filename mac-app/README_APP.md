@@ -103,6 +103,8 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - `VPNGATE_RESULT status=failed` の後は `Current IPv4` / `Exit Country` が通常回線へ戻っても `Connected mismatch` には戻しません。
 - UI 状態は current runtime log の `VPNGATE_RESULT` を優先します。
 - 古い runtime log 由来の monitor event は無視します。
+- `Initialization Sequence Completed` がある log は、明示的な `VPNGATE_RESULT status=failed` が無い限り成功寄りに扱います。
+- heuristic failed は遅延付きの補助判定であり、`VPNGATE_RESULT` より優先しません。
 - アプリ経由の前に Python CLI 単体でも切り分けできます。
   - `sudo python3 vpngate_connect.py --country US --top 10 --connect --openvpn-path /opt/homebrew/sbin/openvpn`
   - `sudo python3 vpngate_connect.py --country KR --top 10 --connect --openvpn-path /opt/homebrew/sbin/openvpn`

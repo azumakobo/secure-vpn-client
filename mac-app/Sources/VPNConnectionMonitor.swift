@@ -7,9 +7,11 @@ struct ConnectionMonitorContext: Sendable {
     let preConnectIPv4: String?
     let openvpnLogPath: String
     let pidPath: String
+    let wrapperPIDPath: String
     let launcherLogPath: String
     let topCandidates: Int
     let pollIntervalSeconds: UInt64
+    let startedAt: Date
 }
 
 enum MonitorEvent: Sendable {
@@ -29,6 +31,7 @@ enum MonitorEvent: Sendable {
 }
 
 final class VPNConnectionMonitor {
+    private static let heuristicFailureDelaySeconds: TimeInterval = 25
     private var task: Task<Void, Never>?
 
     func start(context: ConnectionMonitorContext) -> AsyncStream<MonitorEvent> {
@@ -82,10 +85,18 @@ final class VPNConnectionMonitor {
         let logText = (try? String(contentsOfFile: context.openvpnLogPath, encoding: .utf8)) ?? ""
         let currentIPv4 = currentIPv4Address()
         let pidExists = FileManager.default.fileExists(atPath: context.pidPath)
+        let wrapperPIDExists = FileManager.default.fileExists(atPath: context.wrapperPIDPath)
         let openvpnPID = currentPID(from: context.pidPath)
-        let openvpnPIDAlive = openvpnPID.map(isPIDAlive) ?? false
+        let wrapperPID = currentPID(from: context.wrapperPIDPath)
+        let openvpnPIDAlive = openvpnPID.map(isPIDAlive)
+        let wrapperPIDAlive = wrapperPID.map(isPIDAlive)
+        let hasInitializationCompleted = logText.contains("Initialization Sequence Completed")
+        let explicitResult = parseResultLine(from: logText)
+        let hasExplicitConnectedResult = explicitResult?.status == "connected"
+        let hasExplicitFailedResult = explicitResult?.status == "failed"
+        let runtimeAgeSeconds = Date().timeIntervalSince(context.startedAt)
 
-        if let result = parseResultLine(from: logText) {
+        if let result = explicitResult {
             if result.status == "connected" {
                 return .connected(
                     requestedCountryCode: result.countryCode ?? context.countryCode,
@@ -117,43 +128,69 @@ final class VPNConnectionMonitor {
 
         if logText.localizedCaseInsensitiveContains("no server")
             || logText.localizedCaseInsensitiveContains("見つかりませんでした") {
-            guard !pidExists && !openvpnPIDAlive else {
-                return .logUpdated
+            if shouldAcceptHeuristicFailure(
+                hasInitializationCompleted: hasInitializationCompleted,
+                hasExplicitConnectedResult: hasExplicitConnectedResult,
+                hasExplicitFailedResult: hasExplicitFailedResult,
+                runtimeAgeSeconds: runtimeAgeSeconds,
+                openvpnPIDAlive: openvpnPIDAlive,
+                wrapperPIDAlive: wrapperPIDAlive,
+                launcherLogPath: context.launcherLogPath
+            ) {
+                return .failed(
+                    message: "Failed: all \(context.topCandidates) \(context.countryName) candidates failed. Try Refresh Server List or increase Top Candidates.",
+                    sourceLogPath: context.openvpnLogPath,
+                    isExplicitResult: false
+                )
             }
-            return .failed(
-                message: "Failed: no OpenVPN server available for \(context.countryName)",
-                sourceLogPath: context.openvpnLogPath,
-                isExplicitResult: false
-            )
+            return .logUpdated
         }
 
         if logText.localizedCaseInsensitiveContains("all ")
             && logText.localizedCaseInsensitiveContains(" candidates failed") {
-            guard !pidExists && !openvpnPIDAlive else {
-                return .logUpdated
+            if shouldAcceptHeuristicFailure(
+                hasInitializationCompleted: hasInitializationCompleted,
+                hasExplicitConnectedResult: hasExplicitConnectedResult,
+                hasExplicitFailedResult: hasExplicitFailedResult,
+                runtimeAgeSeconds: runtimeAgeSeconds,
+                openvpnPIDAlive: openvpnPIDAlive,
+                wrapperPIDAlive: wrapperPIDAlive,
+                launcherLogPath: context.launcherLogPath
+            ) {
+                return .failed(
+                    message: "Failed: all \(context.topCandidates) \(context.countryName) candidates failed. Try Refresh Server List or increase Top Candidates.",
+                    sourceLogPath: context.openvpnLogPath,
+                    isExplicitResult: false
+                )
             }
-            return .failed(
-                message: "Failed: all \(context.topCandidates) \(context.countryName) candidates failed. Try Refresh Server List or increase Top Candidates.",
-                sourceLogPath: context.openvpnLogPath,
-                isExplicitResult: false
-            )
+            return .logUpdated
         }
 
         if logText.localizedCaseInsensitiveContains("options error")
+            || logText.localizedCaseInsensitiveContains("error:")
+            || logText.localizedCaseInsensitiveContains("エラー:")
             || logText.localizedCaseInsensitiveContains("authentication failed")
             || logText.localizedCaseInsensitiveContains("tls error")
             || logText.localizedCaseInsensitiveContains("failed") {
-            guard !pidExists && !openvpnPIDAlive else {
-                return .logUpdated
+            if shouldAcceptHeuristicFailure(
+                hasInitializationCompleted: hasInitializationCompleted,
+                hasExplicitConnectedResult: hasExplicitConnectedResult,
+                hasExplicitFailedResult: hasExplicitFailedResult,
+                runtimeAgeSeconds: runtimeAgeSeconds,
+                openvpnPIDAlive: openvpnPIDAlive,
+                wrapperPIDAlive: wrapperPIDAlive,
+                launcherLogPath: context.launcherLogPath
+            ) {
+                return .failed(
+                    message: "Failed: all \(context.topCandidates) \(context.countryName) candidates failed. Try Refresh Server List or increase Top Candidates.",
+                    sourceLogPath: context.openvpnLogPath,
+                    isExplicitResult: false
+                )
             }
-            return .failed(
-                message: "Failed: all \(context.topCandidates) \(context.countryName) candidates failed. Try Refresh Server List or increase Top Candidates.",
-                sourceLogPath: context.openvpnLogPath,
-                isExplicitResult: false
-            )
+            return .logUpdated
         }
 
-        if !pidExists && pollCount > 1 {
+        if !pidExists && !wrapperPIDExists && pollCount > 1 {
             return .disconnected(ip: currentIPv4)
         }
 
@@ -244,6 +281,34 @@ final class VPNConnectionMonitor {
 
     private static func isPIDAlive(_ pid: Int) -> Bool {
         Darwin.kill(pid_t(pid), 0) == 0
+    }
+
+    private static func shouldAcceptHeuristicFailure(
+        hasInitializationCompleted: Bool,
+        hasExplicitConnectedResult: Bool,
+        hasExplicitFailedResult: Bool,
+        runtimeAgeSeconds: TimeInterval,
+        openvpnPIDAlive: Bool?,
+        wrapperPIDAlive: Bool?,
+        launcherLogPath: String
+    ) -> Bool {
+        let openvpnAliveText = openvpnPIDAlive.map { $0 ? "true" : "false" } ?? "unknown"
+        let wrapperAliveText = wrapperPIDAlive.map { $0 ? "true" : "false" } ?? "unknown"
+        VPNRuntimeService.appendText(
+            """
+            heuristic failure check hasInitializationCompleted=\(hasInitializationCompleted) hasExplicitConnectedResult=\(hasExplicitConnectedResult) hasExplicitFailedResult=\(hasExplicitFailedResult) runtimeAgeSeconds=\(Int(runtimeAgeSeconds)) openvpnPIDAlive=\(openvpnAliveText) wrapperPIDAlive=\(wrapperAliveText)
+            """,
+            toPath: launcherLogPath
+        )
+        guard !hasExplicitConnectedResult else { return false }
+        guard !hasInitializationCompleted else { return false }
+        if hasExplicitFailedResult {
+            return true
+        }
+        guard runtimeAgeSeconds >= heuristicFailureDelaySeconds else { return false }
+        let openvpnStopped = openvpnPIDAlive != true
+        let wrapperStopped = wrapperPIDAlive != true
+        return openvpnStopped && wrapperStopped
     }
 
     private static func currentCountryCode() -> String? {

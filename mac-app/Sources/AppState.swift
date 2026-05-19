@@ -691,9 +691,11 @@ final class AppState: ObservableObject {
             preConnectIPv4: preConnectIPv4,
             openvpnLogPath: openvpnLogPath,
             pidPath: runtimeService.pidURL.path,
+            wrapperPIDPath: runtimeService.wrapperPIDURL.path,
             launcherLogPath: launcherLogURL.path,
             topCandidates: topCandidates,
-            pollIntervalSeconds: 2
+            pollIntervalSeconds: 2,
+            startedAt: Date()
         )
         appendText("monitor context created\n", to: launcherLogURL)
         let stream = connectionMonitor.start(context: context)
@@ -782,6 +784,10 @@ final class AppState: ObservableObject {
             }
             if !isExplicitResult, let pid = readOpenVPNPID(), confirmPIDAlive(pid) {
                 appendText("monitor failed ignored because openvpn pid is still alive\n", to: launcherLogURL)
+                return
+            }
+            if runtimeLogShowsConnectionSuccess(atPath: sourceLogPath) {
+                appendText("monitor failed ignored because runtime log shows connection success\n", to: launcherLogURL)
                 return
             }
             appendText("monitor failed accepted from current log\n", to: launcherLogURL)
@@ -1147,6 +1153,14 @@ final class AppState: ObservableObject {
 
     private func confirmPIDAlive(_ pid: Int) -> Bool {
         kill(pid_t(pid), 0) == 0
+    }
+
+    private func runtimeLogShowsConnectionSuccess(atPath path: String) -> Bool {
+        guard let logText = try? String(contentsOfFile: path, encoding: .utf8) else {
+            return false
+        }
+        return logText.contains("VPNGATE_RESULT status=connected")
+            || logText.contains("Initialization Sequence Completed")
     }
 
     private func handleDryRunTermination(_ process: Process) {
