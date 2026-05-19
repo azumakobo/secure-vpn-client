@@ -71,6 +71,7 @@ final class AppState: ObservableObject {
     private var didNotifyConnected = false
     private var monitorConsumerTask: Task<Void, Never>?
     private var connectionState: ConnectionState = .idle
+    private var failedRuntimeLogPath: String?
 
     private let sourceFileURL = URL(fileURLWithPath: #filePath)
     private let runtimeService = VPNRuntimeService()
@@ -630,6 +631,7 @@ final class AppState: ObservableObject {
         openvpnLogPath: String
     ) {
         stopConnectionMonitor()
+        failedRuntimeLogPath = nil
         let context = ConnectionMonitorContext(
             countryCode: countryCode,
             countryName: countryName,
@@ -659,7 +661,15 @@ final class AppState: ObservableObject {
 
     private func applyMonitorEvent(_ event: MonitorEvent) {
         switch event {
-        case .connected(let requestedCountryCode, let requestedCountryName, let exitIPv4, let verifiedCountryCode, let openvpnPID):
+        case .connected(let requestedCountryCode, let requestedCountryName, let exitIPv4, let verifiedCountryCode, let openvpnPID, let sourceLogPath):
+            guard currentOpenVPNLogURL?.path == sourceLogPath else {
+                appendText("monitor event: connected ignored due to stale log path\n", to: launcherLogURL)
+                return
+            }
+            guard failedRuntimeLogPath != sourceLogPath else {
+                appendText("monitor event: connected ignored after failed result\n", to: launcherLogURL)
+                return
+            }
             appendText("monitor event: connected\n", to: launcherLogURL)
             let resolvedIPv4 = exitIPv4 ?? currentIPv4
             currentIPv4 = resolvedIPv4
@@ -706,21 +716,26 @@ final class AppState: ObservableObject {
             connectionState = .disconnected
             updateStatus("Disconnected")
             stopConnectionMonitor()
-        case .failed(let message):
+        case .failed(let message, let sourceLogPath):
+            guard currentOpenVPNLogURL?.path == sourceLogPath else {
+                appendText("monitor event: failed ignored due to stale log path\n", to: launcherLogURL)
+                return
+            }
             appendText("monitor event: failed\n", to: launcherLogURL)
+            failedRuntimeLogPath = sourceLogPath
             connectedCountryCode = nil
             connectedCountryName = nil
-            requestedCountryCode = nil
-            requestedCountryName = nil
             verifiedExitCountryCode = nil
             openvpnPID = nil
             pendingCountryCode = nil
             pendingCountryName = nil
             isProcessRunning = false
+            didNotifyConnected = false
             connectionState = .failed(message: message)
             updateStatus(message.hasPrefix("Failed") ? message : "Failed: \(message)")
-            showAlert(title: "Connection failed", message: message)
             stopConnectionMonitor()
+            refreshExitVerificationAfterFailure()
+            showAlert(title: "Connection failed", message: message)
         case .logUpdated:
             break
         case .timeout:
@@ -1007,6 +1022,7 @@ final class AppState: ObservableObject {
         runtimeService.removeRuntimePIDFiles()
         currentProcess = nil
         currentOpenVPNLogURL = nil
+        failedRuntimeLogPath = nil
         connectedCountryCode = nil
         connectedCountryName = nil
         if clearRequest {
@@ -1021,6 +1037,19 @@ final class AppState: ObservableObject {
         isProcessRunning = false
         stopConnectionMonitor()
         connectionState = .idle
+    }
+
+    private func refreshExitVerificationAfterFailure() {
+        fetchCurrentIPv4 { [weak self] ip in
+            guard let self else { return }
+            if let ip {
+                self.currentIPv4 = ip
+            }
+            self.fetchExitCountryCode { [weak self] countryCode in
+                guard let self else { return }
+                self.verifiedExitCountryCode = countryCode
+            }
+        } onFailure: { }
     }
 
     private func handleDryRunTermination(_ process: Process) {

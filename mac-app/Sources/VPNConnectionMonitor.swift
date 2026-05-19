@@ -17,10 +17,11 @@ enum MonitorEvent: Sendable {
         requestedCountryName: String,
         exitIPv4: String?,
         verifiedCountryCode: String?,
-        openvpnPID: Int?
+        openvpnPID: Int?,
+        sourceLogPath: String
     )
     case disconnected(ip: String?)
-    case failed(message: String)
+    case failed(message: String, sourceLogPath: String)
     case logUpdated
     case timeout
     case stillConnecting(ip: String?)
@@ -40,9 +41,16 @@ final class VPNConnectionMonitor {
                     do {
                         let event = try Self.poll(context: context, pollCount: pollCount)
                         continuation.yield(event)
+                        switch event {
+                        case .failed, .disconnected, .timeout:
+                            continuation.finish()
+                            return
+                        default:
+                            break
+                        }
                     } catch {
                         VPNRuntimeService.appendText("monitor error: \(error.localizedDescription)\n", toPath: context.launcherLogPath)
-                        continuation.yield(.failed(message: "Connection monitor error"))
+                        continuation.yield(.failed(message: "Connection monitor error", sourceLogPath: context.openvpnLogPath))
                         break
                     }
                     pollCount += 1
@@ -81,11 +89,15 @@ final class VPNConnectionMonitor {
                     requestedCountryName: context.countryName,
                     exitIPv4: result.exitIPv4 ?? currentIPv4,
                     verifiedCountryCode: result.verifiedCountryCode,
-                    openvpnPID: result.openvpnPID
+                    openvpnPID: result.openvpnPID,
+                    sourceLogPath: context.openvpnLogPath
                 )
             }
             if result.status == "failed" {
-                return .failed(message: failureMessage(from: result, context: context))
+                return .failed(
+                    message: failureMessage(from: result, context: context),
+                    sourceLogPath: context.openvpnLogPath
+                )
             }
         }
 
@@ -97,19 +109,24 @@ final class VPNConnectionMonitor {
                 requestedCountryName: context.countryName,
                 exitIPv4: currentIPv4,
                 verifiedCountryCode: currentCountryCode(),
-                openvpnPID: currentPID(from: context.pidPath)
+                openvpnPID: currentPID(from: context.pidPath),
+                sourceLogPath: context.openvpnLogPath
             )
         }
 
         if logText.localizedCaseInsensitiveContains("no server")
             || logText.localizedCaseInsensitiveContains("見つかりませんでした") {
-            return .failed(message: "Failed: no OpenVPN server available for \(context.countryName)")
+            return .failed(
+                message: "Failed: no OpenVPN server available for \(context.countryName)",
+                sourceLogPath: context.openvpnLogPath
+            )
         }
 
         if logText.localizedCaseInsensitiveContains("all ")
             && logText.localizedCaseInsensitiveContains(" candidates failed") {
             return .failed(
-                message: "Failed: all \(context.topCandidates) \(context.countryName) candidates failed. Try Refresh Server List or increase Top Candidates."
+                message: "Failed: all \(context.topCandidates) \(context.countryName) candidates failed. Try Refresh Server List or increase Top Candidates.",
+                sourceLogPath: context.openvpnLogPath
             )
         }
 
@@ -118,7 +135,8 @@ final class VPNConnectionMonitor {
             || logText.localizedCaseInsensitiveContains("tls error")
             || logText.localizedCaseInsensitiveContains("failed") {
             return .failed(
-                message: "Failed: all \(context.topCandidates) \(context.countryName) candidates failed. Try Refresh Server List or increase Top Candidates."
+                message: "Failed: all \(context.topCandidates) \(context.countryName) candidates failed. Try Refresh Server List or increase Top Candidates.",
+                sourceLogPath: context.openvpnLogPath
             )
         }
 

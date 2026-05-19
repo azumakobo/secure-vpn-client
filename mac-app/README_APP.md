@@ -84,6 +84,9 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - United States は候補数が少ない時があり、外部IP判定では `GB` / `JP` / `KR` などに見える場合があります。
 - `Strict Exit Country Mode` を ON にすると、このような candidate は失敗扱いで次候補へ進みます。
 - `Strict Exit Country Mode` を OFF にすると、country mismatch を警告付き成功として使えます。
+- `Strict Exit Country Mode` で全候補が不一致だった場合は `Failed` になります。
+- `Failed` 後に `Current IPv4` / `Exit Country` が通常回線へ戻っても、それは `Connected` を意味しません。
+- mismatch 表示は `VPNGATE_RESULT status=connected` の成功時のみ使います。
 - `Current IPv4` は `Check IPv4` 実行時と接続成功時に更新します。
 - `Disconnect` は PID ファイルを優先し、PID がない場合のみ fallback として `pkill openvpn` を使います。
 - 開発版では real-connect 前に runtime 由来プロセスを cleanup し、`1 app = 1 active VPN connection` に制限します。
