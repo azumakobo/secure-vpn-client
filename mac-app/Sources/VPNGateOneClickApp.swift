@@ -26,7 +26,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var menu: NSMenu?
     private var statusMenuItem: NSMenuItem?
+    private var requestedMenuItem: NSMenuItem?
     private var ipv4MenuItem: NSMenuItem?
+    private var exitCountryMenuItem: NSMenuItem?
     private var refreshServersItem: NSMenuItem?
     private var countryMenuItems: [String: NSMenuItem] = [:]
     private var dryRunItem: NSMenuItem?
@@ -90,10 +92,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(statusItem)
         statusMenuItem = statusItem
 
+        let requestedItem = NSMenuItem(
+            title: "Requested: \(appState.requestedCountryName ?? "None")",
+            action: nil,
+            keyEquivalent: ""
+        )
+        requestedItem.isEnabled = false
+        menu.addItem(requestedItem)
+        requestedMenuItem = requestedItem
+
         let ipv4Item = NSMenuItem(title: "Current IPv4: \(appState.currentIPv4)", action: nil, keyEquivalent: "")
         ipv4Item.isEnabled = false
         menu.addItem(ipv4Item)
         ipv4MenuItem = ipv4Item
+
+        let exitCountryItem = NSMenuItem(
+            title: "Exit Country: \(appState.verifiedExitCountryCode ?? "Unknown")",
+            action: nil,
+            keyEquivalent: ""
+        )
+        exitCountryItem.isEnabled = false
+        menu.addItem(exitCountryItem)
+        exitCountryMenuItem = exitCountryItem
 
         menu.addItem(.separator())
 
@@ -215,7 +235,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.applyMenuState() }
             .store(in: &cancellables)
+        appState.$requestedCountryName
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyMenuState() }
+            .store(in: &cancellables)
         appState.$connectedCountryCode
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyMenuState() }
+            .store(in: &cancellables)
+        appState.$verifiedExitCountryCode
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.applyMenuState() }
             .store(in: &cancellables)
@@ -251,7 +279,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func applyMenuState() {
         statusMenuItem?.title = "Status: \(appState.statusMessage)"
+        requestedMenuItem?.title = "Requested: \(appState.requestedCountryName ?? "None")"
         ipv4MenuItem?.title = "Current IPv4: \(appState.currentIPv4)"
+        exitCountryMenuItem?.title = "Exit Country: \(appState.verifiedExitCountryCode ?? "Unknown")"
         dryRunItem?.state = appState.dryRun ? .on : .off
         for (value, item) in topCandidateChoiceItems {
             item.state = appState.topCandidates == value ? .on : .off

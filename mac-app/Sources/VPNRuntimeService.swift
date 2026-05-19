@@ -54,6 +54,8 @@ struct VPNRuntimeService {
             "--connect",
             "--openvpn-path",
             Self.shellQuote(openvpnPath),
+            "--pid-file",
+            Self.shellQuote(pidURL.path),
             "--output-base-dir",
             Self.shellQuote(outputBaseDir),
         ]
@@ -79,7 +81,7 @@ struct VPNRuntimeService {
 
     func disconnectCommand() -> String {
         if FileManager.default.fileExists(atPath: pidURL.path) {
-            return "if [ -f \(Self.shellQuote(pidURL.path)) ]; then kill $(cat \(Self.shellQuote(pidURL.path))) && rm -f \(Self.shellQuote(pidURL.path)); else pkill openvpn; fi"
+            return "if [ -f \(Self.shellQuote(pidURL.path)) ]; then pid=$(cat \(Self.shellQuote(pidURL.path))); kill -TERM \"$pid\" 2>/dev/null || true; sleep 2; kill -0 \"$pid\" 2>/dev/null && kill -KILL \"$pid\" 2>/dev/null || true; rm -f \(Self.shellQuote(pidURL.path)); else pkill openvpn; fi"
         }
         return "pkill openvpn"
     }

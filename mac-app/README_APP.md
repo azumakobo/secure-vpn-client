@@ -51,6 +51,7 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 国リストから接続する方式に変更しています。  
 接続中の国だけにチェックマークが付き、その国の行は `Disconnect` として動作します。  
 接続状態はメニュー先頭の `Status:` 行で確認します。  
+`Requested:` にはユーザーが押した国を表示し、`Exit Country:` には検証済みの出口国コードを表示します。  
 `Dry Run Mode` だけは `Settings...` 内でチェックマーク付き ON/OFF を示します。
 `Refresh Server List` を押すと VPN Gate CSV を再取得し、各国の候補数を表示します。  
 候補数が 0 の国は `No server` と表示され、`Show unavailable countries` の設定に応じて表示または非表示にできます。
@@ -75,6 +76,10 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - これは Swift Concurrency の actor isolation 違反を避けるためです。
 - 機能は維持したまま、監視処理を `VPNConnectionMonitor` へ分離しています。
 - background 処理は `Sendable` な context だけを扱い、UI 更新は MainActor に戻して行います。
+- Requested country と verified exit country は一致しない場合があります。
+- VPN Gate の出口 IP 所在地は `ipinfo.io` など外部 IP 判定サービスに依存するため、表示は近似値です。
+- `Current IPv4` は `Check IPv4` 実行時と接続成功時に更新します。
+- `Disconnect` は PID ファイルを優先し、PID がない場合のみ fallback として `pkill openvpn` を使います。
 - アプリ経由の前に Python CLI 単体でも切り分けできます。
   - `sudo python3 vpngate_connect.py --country US --top 10 --connect --openvpn-path /opt/homebrew/sbin/openvpn`
   - `sudo python3 vpngate_connect.py --country KR --top 10 --connect --openvpn-path /opt/homebrew/sbin/openvpn`

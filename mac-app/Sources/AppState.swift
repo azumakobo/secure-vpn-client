@@ -25,6 +25,22 @@ struct CountryAvailability: Equatable {
     let udpCount: Int
 }
 
+enum ConnectionState {
+    case idle
+    case preparing(requestedCountryCode: String, requestedCountryName: String)
+    case connecting(requestedCountryCode: String, requestedCountryName: String)
+    case connected(
+        requestedCountryCode: String,
+        requestedCountryName: String,
+        exitIPv4: String,
+        verifiedCountryCode: String?,
+        openvpnPID: Int?
+    )
+    case disconnecting(openvpnPID: Int?)
+    case disconnected
+    case failed(message: String)
+}
+
 @MainActor
 final class AppState: ObservableObject {
     @Published var statusMessage = "Idle"
@@ -36,8 +52,12 @@ final class AppState: ObservableObject {
     @Published var preferTCP443 = false
     @Published var preferUDP = false
     @Published var showUnavailableCountries = true
+    @Published var requestedCountryCode: String?
+    @Published var requestedCountryName: String?
     @Published var connectedCountryCode: String?
     @Published var connectedCountryName: String?
+    @Published var verifiedExitCountryCode: String?
+    @Published var openvpnPID: Int?
     @Published var countryAvailability: [String: CountryAvailability] = [:]
 
     private var currentProcess: Process?
@@ -48,6 +68,7 @@ final class AppState: ObservableObject {
     private var pendingCountryName: String?
     private var didNotifyConnected = false
     private var monitorConsumerTask: Task<Void, Never>?
+    private var connectionState: ConnectionState = .idle
 
     private let sourceFileURL = URL(fileURLWithPath: #filePath)
     private let runtimeService = VPNRuntimeService()
@@ -127,6 +148,12 @@ final class AppState: ObservableObject {
         didNotifyConnected = false
         pendingCountryCode = countryCode
         pendingCountryName = countryName
+        requestedCountryCode = countryCode
+        requestedCountryName = countryName
+        connectedCountryCode = nil
+        connectedCountryName = nil
+        verifiedExitCountryCode = nil
+        openvpnPID = nil
         baselineIPv4 = currentIPv4 == "Unknown" ? nil : currentIPv4
 
         if dryRun {
@@ -134,7 +161,8 @@ final class AppState: ObservableObject {
             return
         }
 
-        updateStatus("Connecting to \(countryName)...")
+        connectionState = .preparing(requestedCountryCode: countryCode, requestedCountryName: countryName)
+        updateStatus("Preparing \(countryName)...")
         startRealConnect(scriptURL: scriptURL, countryCode: countryCode, countryName: countryName)
     }
 
@@ -144,6 +172,7 @@ final class AppState: ObservableObject {
         suppressAlert: Bool = false
     ) {
         appendText("Disconnect clicked\n", to: launcherLogURL)
+        connectionState = .disconnecting(openvpnPID: openvpnPID)
         updateStatus("Disconnecting...")
 
         if let process = currentProcess {
@@ -184,10 +213,20 @@ final class AppState: ObservableObject {
     }
 
     func checkIPv4() {
+        refreshExitVerification(showAlertOnSuccess: true)
+    }
+
+    private func refreshExitVerification(showAlertOnSuccess: Bool = false) {
         fetchCurrentIPv4 { [weak self] ip in
             guard let self, let ip else { return }
             self.currentIPv4 = ip
-            self.showAlert(title: "Current IPv4", message: ip)
+            self.fetchExitCountryCode { countryCode in
+                self.verifiedExitCountryCode = countryCode
+                if showAlertOnSuccess {
+                    let suffix = countryCode.map { "\nExit Country: \($0)" } ?? ""
+                    self.showAlert(title: "Current IPv4", message: "\(ip)\(suffix)")
+                }
+            }
         } onFailure: { [weak self] in
             self?.updateStatus("Failed")
         }
@@ -412,19 +451,22 @@ final class AppState: ObservableObject {
                 VPNRuntimeService.appendText("Runtime script written\n", toPath: context.launcherLogPath)
                 VPNRuntimeService.appendText("pid file path: \(runtimeService.pidURL.path)\n", toPath: context.launcherLogPath)
 
-                VPNRuntimeService.runAdminShellCommand(
-                    shellCommand: VPNRuntimeService.shellQuote(runtimeService.runScriptURL.path),
-                    launcherLogPath: context.launcherLogPath,
-                    successLog: "Admin osascript returned\n",
-                    failureLog: "Error if any: failed to start admin script\n"
+        VPNRuntimeService.runAdminShellCommand(
+            shellCommand: VPNRuntimeService.shellQuote(runtimeService.runScriptURL.path),
+            launcherLogPath: context.launcherLogPath,
+            successLog: "Admin osascript returned\n",
+            failureLog: "Error if any: failed to start admin script\n"
                 ) { [weak self] success in
                     guard let self else { return }
                     if success {
                         self.currentOpenVPNLogURL = runtimeLogURL
-                        self.connectedCountryCode = countryCode
-                        self.connectedCountryName = countryName
                         self.pendingCountryCode = countryCode
                         self.pendingCountryName = countryName
+                        self.connectionState = .connecting(
+                            requestedCountryCode: countryCode,
+                            requestedCountryName: countryName
+                        )
+                        self.updateStatus("Connecting to \(countryName)...")
                         self.startConnectionMonitor(
                             countryCode: countryCode,
                             countryName: countryName,
@@ -435,6 +477,7 @@ final class AppState: ObservableObject {
                         self.isProcessRunning = false
                         self.connectedCountryCode = nil
                         self.connectedCountryName = nil
+                        self.connectionState = .failed(message: "Failed to start admin script")
                         self.updateStatus("Failed")
                         self.showAlert(title: "Connection failed", message: "Open Latest Log for details.")
                     }
@@ -448,6 +491,7 @@ final class AppState: ObservableObject {
                     self.isProcessRunning = false
                     self.connectedCountryCode = nil
                     self.connectedCountryName = nil
+                    self.connectionState = .failed(message: "Background real connect failed")
                     self.updateStatus("Failed")
                     self.showAlert(title: "Connection failed", message: "Open Latest Log for details.")
                 }
@@ -533,15 +577,32 @@ final class AppState: ObservableObject {
 
     private func applyMonitorEvent(_ event: MonitorEvent) {
         switch event {
-        case .connected(let ip):
+        case .connected(let requestedCountryCode, let requestedCountryName, let exitIPv4, let verifiedCountryCode, let openvpnPID):
             appendText("monitor event: connected\n", to: launcherLogURL)
-            if let ip {
-                currentIPv4 = ip
-            }
+            let resolvedIPv4 = exitIPv4 ?? currentIPv4
+            currentIPv4 = resolvedIPv4
+            self.verifiedExitCountryCode = verifiedCountryCode
+            self.openvpnPID = openvpnPID
+            self.connectedCountryCode = requestedCountryCode
+            self.connectedCountryName = requestedCountryName
+            self.requestedCountryCode = requestedCountryCode
+            self.requestedCountryName = requestedCountryName
             pendingCountryCode = nil
             pendingCountryName = nil
             isProcessRunning = false
-            updateStatus("Connected to \(connectedCountryName ?? "Unknown")")
+            connectionState = .connected(
+                requestedCountryCode: requestedCountryCode,
+                requestedCountryName: requestedCountryName,
+                exitIPv4: resolvedIPv4,
+                verifiedCountryCode: verifiedCountryCode,
+                openvpnPID: openvpnPID
+            )
+            if let verifiedCountryCode, verifiedCountryCode != requestedCountryCode {
+                updateStatus("Connected, requested \(requestedCountryName), exit appears \(verifiedCountryCode)")
+            } else {
+                updateStatus("Connected to \(requestedCountryName)")
+            }
+            refreshExitVerification()
             if !didNotifyConnected {
                 didNotifyConnected = true
                 showAlert(title: "Connected", message: "Connected. Check IPv4 with curl -4 if needed.")
@@ -553,19 +614,29 @@ final class AppState: ObservableObject {
             }
             connectedCountryCode = nil
             connectedCountryName = nil
+            requestedCountryCode = nil
+            requestedCountryName = nil
+            verifiedExitCountryCode = nil
+            openvpnPID = nil
             pendingCountryCode = nil
             pendingCountryName = nil
             isProcessRunning = false
+            connectionState = .disconnected
             updateStatus("Disconnected")
             stopConnectionMonitor()
         case .failed(let message):
             appendText("monitor event: failed\n", to: launcherLogURL)
             connectedCountryCode = nil
             connectedCountryName = nil
+            requestedCountryCode = nil
+            requestedCountryName = nil
+            verifiedExitCountryCode = nil
+            openvpnPID = nil
             pendingCountryCode = nil
             pendingCountryName = nil
             isProcessRunning = false
-            updateStatus(message)
+            connectionState = .failed(message: message)
+            updateStatus(message.hasPrefix("Failed") ? message : "Failed: \(message)")
             showAlert(title: "Connection failed", message: message)
             stopConnectionMonitor()
         case .logUpdated:
@@ -580,6 +651,10 @@ final class AppState: ObservableObject {
                 currentIPv4 = ip
             }
             if let countryName = pendingCountryName ?? connectedCountryName {
+                connectionState = .connecting(
+                    requestedCountryCode: pendingCountryCode ?? requestedCountryCode ?? "",
+                    requestedCountryName: countryName
+                )
                 updateStatus("Connecting to \(countryName)...")
             }
         }
@@ -590,34 +665,48 @@ final class AppState: ObservableObject {
         nextCountryName: String?,
         suppressAlert: Bool
     ) {
-        runtimeService.removePIDFile()
-        connectedCountryCode = nil
-        connectedCountryName = nil
-        pendingCountryCode = nil
-        pendingCountryName = nil
-        didNotifyConnected = false
-        fetchCurrentIPv4 { [weak self] ip in
+        let pidToConfirm = openvpnPID ?? readOpenVPNPID()
+        confirmProcessStopped(pidToConfirm) { [weak self] stopped in
             guard let self else { return }
-            if let ip {
-                self.currentIPv4 = ip
-            }
-            self.isProcessRunning = false
-            self.updateStatus("Disconnected")
-            if !suppressAlert {
-                self.showAlert(title: "Disconnected", message: "Stop command sent")
-            }
-            if let nextCountryCode, let nextCountryName {
-                self.connect(countryCode: nextCountryCode, countryName: nextCountryName)
-            }
-        } onFailure: { [weak self] in
-            guard let self else { return }
-            self.isProcessRunning = false
-            self.updateStatus("Disconnected")
-            if !suppressAlert {
-                self.showAlert(title: "Disconnected", message: "Stop command sent")
-            }
-            if let nextCountryCode, let nextCountryName {
-                self.connect(countryCode: nextCountryCode, countryName: nextCountryName)
+            self.appendText("Disconnect process check pid=\(pidToConfirm.map(String.init) ?? "none") stopped=\(stopped)\n", to: self.launcherLogURL)
+            self.runtimeService.removePIDFile()
+            self.connectedCountryCode = nil
+            self.connectedCountryName = nil
+            self.requestedCountryCode = nil
+            self.requestedCountryName = nil
+            self.verifiedExitCountryCode = nil
+            self.openvpnPID = nil
+            self.pendingCountryCode = nil
+            self.pendingCountryName = nil
+            self.didNotifyConnected = false
+            self.connectionState = .disconnected
+            self.fetchCurrentIPv4 { [weak self] ip in
+                guard let self else { return }
+                if let ip {
+                    self.currentIPv4 = ip
+                }
+                self.fetchExitCountryCode { [weak self] countryCode in
+                    guard let self else { return }
+                    self.verifiedExitCountryCode = countryCode
+                    self.isProcessRunning = false
+                    self.updateStatus("Disconnected")
+                    if !suppressAlert {
+                        self.showAlert(title: "Disconnected", message: "Stop command sent")
+                    }
+                    if let nextCountryCode, let nextCountryName {
+                        self.connect(countryCode: nextCountryCode, countryName: nextCountryName)
+                    }
+                }
+            } onFailure: { [weak self] in
+                guard let self else { return }
+                self.isProcessRunning = false
+                self.updateStatus("Disconnected")
+                if !suppressAlert {
+                    self.showAlert(title: "Disconnected", message: "Stop command sent")
+                }
+                if let nextCountryCode, let nextCountryName {
+                    self.connect(countryCode: nextCountryCode, countryName: nextCountryName)
+                }
             }
         }
     }
@@ -752,6 +841,70 @@ final class AppState: ObservableObject {
                 }
             }
         }
+    }
+
+    private func fetchExitCountryCode(onSuccess: @escaping @MainActor (String?) -> Void) {
+        let process = Process()
+        let outputPipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+        process.arguments = ["-4", "https://ipinfo.io/country"]
+        process.standardOutput = outputPipe
+        process.standardError = Pipe()
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try process.run()
+                process.waitUntilExit()
+                let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
+                let text = String(decoding: data, as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .uppercased()
+                Task { @MainActor in
+                    onSuccess(text.isEmpty ? nil : text)
+                }
+            } catch {
+                Task { @MainActor in
+                    onSuccess(nil)
+                }
+            }
+        }
+    }
+
+    private func confirmProcessStopped(
+        _ pid: Int?,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        guard let pid else {
+            completion(true)
+            return
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/ps")
+        process.arguments = ["-p", String(pid)]
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                try process.run()
+                process.waitUntilExit()
+                Task { @MainActor in
+                    completion(process.terminationStatus != 0)
+                }
+            } catch {
+                Task { @MainActor in
+                    completion(true)
+                }
+            }
+        }
+    }
+
+    private func readOpenVPNPID() -> Int? {
+        guard let text = try? String(contentsOf: runtimeService.pidURL, encoding: .utf8) else {
+            return nil
+        }
+        return Int(text.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     private func handleDryRunTermination(_ process: Process) {

@@ -12,7 +12,13 @@ struct ConnectionMonitorContext: Sendable {
 }
 
 enum MonitorEvent: Sendable {
-    case connected(ip: String?)
+    case connected(
+        requestedCountryCode: String,
+        requestedCountryName: String,
+        exitIPv4: String?,
+        verifiedCountryCode: String?,
+        openvpnPID: Int?
+    )
     case disconnected(ip: String?)
     case failed(message: String)
     case logUpdated
@@ -68,14 +74,31 @@ final class VPNConnectionMonitor {
         let currentIPv4 = currentIPv4Address()
         let pidExists = FileManager.default.fileExists(atPath: context.pidPath)
 
-        if logText.contains("Initialization Sequence Completed") {
-            return .connected(ip: currentIPv4)
+        if let result = parseResultLine(from: logText) {
+            if result.status == "connected" {
+                return .connected(
+                    requestedCountryCode: result.countryCode ?? context.countryCode,
+                    requestedCountryName: context.countryName,
+                    exitIPv4: result.exitIPv4 ?? currentIPv4,
+                    verifiedCountryCode: result.verifiedCountryCode,
+                    openvpnPID: result.pid
+                )
+            }
+            if result.status == "failed" {
+                return .failed(message: result.reason ?? "Connection failed")
+            }
         }
 
         if let baseline = context.preConnectIPv4,
            let currentIPv4,
            currentIPv4 != baseline {
-            return .connected(ip: currentIPv4)
+            return .connected(
+                requestedCountryCode: context.countryCode,
+                requestedCountryName: context.countryName,
+                exitIPv4: currentIPv4,
+                verifiedCountryCode: currentCountryCode(),
+                openvpnPID: currentPID(from: context.pidPath)
+            )
         }
 
         if logText.localizedCaseInsensitiveContains("no server")
@@ -108,6 +131,68 @@ final class VPNConnectionMonitor {
         }
 
         return .stillConnecting(ip: currentIPv4)
+    }
+
+    private static func parseResultLine(from logText: String) -> (status: String, countryCode: String?, exitIPv4: String?, verifiedCountryCode: String?, pid: Int?, reason: String?)? {
+        let lines = logText.split(separator: "\n").reversed()
+        for rawLine in lines {
+            let line = String(rawLine)
+            guard line.hasPrefix("VPNGATE_RESULT ") else { continue }
+            let payload = String(line.dropFirst("VPNGATE_RESULT ".count))
+            let mapping = parseKeyValuePayload(payload)
+            guard let status = mapping["status"] else { continue }
+            return (
+                status: status,
+                countryCode: mapping["country"],
+                exitIPv4: mapping["ip"],
+                verifiedCountryCode: mapping["verified_country"],
+                pid: mapping["pid"].flatMap(Int.init),
+                reason: mapping["reason"]
+            )
+        }
+        return nil
+    }
+
+    private static func parseKeyValuePayload(_ payload: String) -> [String: String] {
+        let pattern = #"(\w+)=(".*?"|\S+)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [:] }
+        let nsrange = NSRange(payload.startIndex..<payload.endIndex, in: payload)
+        var mapping: [String: String] = [:]
+        for match in regex.matches(in: payload, range: nsrange) {
+            guard match.numberOfRanges == 3,
+                  let keyRange = Range(match.range(at: 1), in: payload),
+                  let valueRange = Range(match.range(at: 2), in: payload) else {
+                continue
+            }
+            let key = String(payload[keyRange])
+            let value = String(payload[valueRange]).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            mapping[key] = value
+        }
+        return mapping
+    }
+
+    private static func currentPID(from pidPath: String) -> Int? {
+        guard let text = try? String(contentsOfFile: pidPath, encoding: .utf8) else { return nil }
+        return Int(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private static func currentCountryCode() -> String? {
+        let process = Process()
+        let outputPipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
+        process.arguments = ["-4", "https://ipinfo.io/country"]
+        process.standardOutput = outputPipe
+        process.standardError = Pipe()
+        do {
+            try process.run()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { return nil }
+            let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
+            let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? nil : text.uppercased()
+        } catch {
+            return nil
+        }
     }
 
     private static func currentIPv4Address() -> String? {
