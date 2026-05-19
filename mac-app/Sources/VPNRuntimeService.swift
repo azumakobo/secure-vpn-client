@@ -1,16 +1,22 @@
 import Foundation
 
-enum CleanupStatus: String {
+enum CleanupResult {
     case success
-    case warning
-    case failed
+    case warning(String)
+    case failed(String)
 }
 
 struct CleanupReport {
-    let status: CleanupStatus
+    let result: CleanupResult
     let commandSucceeded: Bool
+    let commandMessage: String?
     let remainingOpenVPN: Int
     let remainingWrapper: Int
+}
+
+struct AdminCommandResult {
+    let succeeded: Bool
+    let message: String?
 }
 
 struct VPNRuntimeService {
@@ -282,29 +288,37 @@ struct VPNRuntimeService {
 
     func performRuntimeCleanup(
         scriptPaths: [String],
-        launcherLogPath: String,
-        successLog: String,
-        failureLog: String
+        launcherLogPath: String
     ) -> CleanupReport {
-        let commandSucceeded = Self.runAdminShellCommandSync(
+        Self.appendText("cleanup command started\n", toPath: launcherLogPath)
+        let commandResult = Self.runAdminShellCommandDetailed(
             shellCommand: runtimeCleanupCommand(scriptPaths: scriptPaths, launcherLogPath: launcherLogPath),
-            launcherLogPath: launcherLogPath,
-            successLog: successLog,
-            failureLog: failureLog
+            launcherLogPath: launcherLogPath
         )
+        if commandResult.succeeded {
+            Self.appendText("cleanup command finished\n", toPath: launcherLogPath)
+        } else {
+            Self.appendText(
+                "cleanup command warning: \(commandResult.message ?? "non-zero exit")\n",
+                toPath: launcherLogPath
+            )
+            Self.appendText("cleanup command nonzero but continuing to verification\n", toPath: launcherLogPath)
+        }
+        Self.appendText("cleanup verification started\n", toPath: launcherLogPath)
         let verification = verifyRuntimeCleanup(scriptPaths: scriptPaths)
         let hasRemaining = verification.remainingOpenVPN > 0 || verification.remainingWrapper > 0
-        let status: CleanupStatus
+        let result: CleanupResult
         if hasRemaining {
-            status = .failed
-        } else if commandSucceeded {
-            status = .success
+            result = .failed("remaining runtime process found")
+        } else if commandResult.succeeded {
+            result = .success
         } else {
-            status = .warning
+            result = .warning(commandResult.message ?? "cleanup command returned non-zero")
         }
         return CleanupReport(
-            status: status,
-            commandSucceeded: commandSucceeded,
+            result: result,
+            commandSucceeded: commandResult.succeeded,
+            commandMessage: commandResult.message,
             remainingOpenVPN: verification.remainingOpenVPN,
             remainingWrapper: verification.remainingWrapper
         )
@@ -375,6 +389,47 @@ struct VPNRuntimeService {
             appendText("Error if any: \(error.localizedDescription)\n", toPath: launcherLogPath)
             appendText(failureLog, toPath: launcherLogPath)
             return false
+        }
+    }
+
+    static func runAdminShellCommandDetailed(
+        shellCommand: String,
+        launcherLogPath: String
+    ) -> AdminCommandResult {
+        let process = Process()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", "do shell script \(appleScriptStringLiteral(shellCommand)) with administrator privileges"]
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        appendText("osascript started\n", toPath: launcherLogPath)
+
+        do {
+            try process.run()
+            process.waitUntilExit()
+            let stdout = String(
+                decoding: stdoutPipe.fileHandleForReading.readDataToEndOfFile(),
+                as: UTF8.self
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            let stderr = String(
+                decoding: stderrPipe.fileHandleForReading.readDataToEndOfFile(),
+                as: UTF8.self
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            let message = [stdout, stderr]
+                .filter { !$0.isEmpty }
+                .joined(separator: " | ")
+            return AdminCommandResult(
+                succeeded: process.terminationStatus == 0,
+                message: message.isEmpty ? nil : message
+            )
+        } catch {
+            appendText("Error if any: \(error.localizedDescription)\n", toPath: launcherLogPath)
+            return AdminCommandResult(
+                succeeded: false,
+                message: error.localizedDescription
+            )
         }
     }
 

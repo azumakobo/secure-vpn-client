@@ -229,9 +229,7 @@ final class AppState: ObservableObject {
         DispatchQueue.global(qos: .utility).async {
             let report = self.runtimeService.performRuntimeCleanup(
                 scriptPaths: scriptPaths,
-                launcherLogPath: launcherLogPath,
-                successLog: "Force cleanup command finished\n",
-                failureLog: "Force cleanup failed\n"
+                launcherLogPath: launcherLogPath
             )
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -239,12 +237,22 @@ final class AppState: ObservableObject {
                     "cleanup verification remainingOpenVPN=\(report.remainingOpenVPN) remainingWrapper=\(report.remainingWrapper)\n",
                     to: self.launcherLogURL
                 )
+                let resultLabel: String
+                switch report.result {
+                case .success:
+                    resultLabel = "success"
+                case .warning:
+                    resultLabel = "warning"
+                case .failed:
+                    resultLabel = "failed"
+                }
+                self.appendText("pre-connect cleanup result=\(resultLabel)\n", to: self.launcherLogURL)
                 self.resetRuntimeConnectionState()
-                switch report.status {
+                switch report.result {
                 case .success:
                     self.updateStatus("Cleanup completed")
                 case .warning:
-                    self.updateStatus("Cleanup completed")
+                    self.updateStatus("Cleanup completed with warnings")
                 case .failed:
                     self.updateStatus("Cleanup failed: remaining runtime process found")
                 }
@@ -456,33 +464,23 @@ final class AppState: ObservableObject {
                 VPNRuntimeService.appendText("pre-connect cleanup started\n", toPath: context.launcherLogPath)
                 let cleanupReport = runtimeService.performRuntimeCleanup(
                     scriptPaths: scriptPaths,
-                    launcherLogPath: context.launcherLogPath,
-                    successLog: "Pre-connect cleanup command finished\n",
-                    failureLog: "Pre-connect cleanup failed\n"
+                    launcherLogPath: context.launcherLogPath
                 )
                 VPNRuntimeService.appendText(
                     "cleanup verification remainingOpenVPN=\(cleanupReport.remainingOpenVPN) remainingWrapper=\(cleanupReport.remainingWrapper)\n",
                     toPath: context.launcherLogPath
                 )
-                VPNRuntimeService.appendText(
-                    "pre-connect cleanup result=\(cleanupReport.status.rawValue)\n",
-                    toPath: context.launcherLogPath
-                )
-                if cleanupReport.status == .warning {
-                    VPNRuntimeService.appendText(
-                        "cleanup command warning: cleanup command returned non-zero but no runtime process remains\n",
-                        toPath: context.launcherLogPath
-                    )
-                    VPNRuntimeService.appendText(
-                        "proceeding with connection despite cleanup warnings\n",
-                        toPath: context.launcherLogPath
-                    )
-                }
-                guard cleanupReport.status != .failed else {
-                    VPNRuntimeService.appendText(
-                        "blocking connection because remaining runtime process exists\n",
-                        toPath: context.launcherLogPath
-                    )
+                switch cleanupReport.result {
+                case .success:
+                    VPNRuntimeService.appendText("pre-connect cleanup result=success\n", toPath: context.launcherLogPath)
+                    VPNRuntimeService.appendText("cleanup did not block connection\n", toPath: context.launcherLogPath)
+                case .warning:
+                    VPNRuntimeService.appendText("pre-connect cleanup result=warning\n", toPath: context.launcherLogPath)
+                    VPNRuntimeService.appendText("proceeding with connection despite cleanup warnings\n", toPath: context.launcherLogPath)
+                    VPNRuntimeService.appendText("cleanup did not block connection\n", toPath: context.launcherLogPath)
+                case .failed:
+                    VPNRuntimeService.appendText("pre-connect cleanup result=failed\n", toPath: context.launcherLogPath)
+                    VPNRuntimeService.appendText("cleanup blocked connection because remaining process exists\n", toPath: context.launcherLogPath)
                     Task { @MainActor in
                         self.resetRuntimeConnectionState(clearRequest: false)
                         self.connectionState = .failed(message: "Runtime cleanup failed")
