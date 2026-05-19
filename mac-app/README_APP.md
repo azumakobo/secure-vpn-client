@@ -71,6 +71,7 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - `Candidate Timeout` は `10 / 20 / 30 sec` から選べます。初期値は `20 sec` です。
 - `Prefer TCP 443 when available` は TCP 443 候補を優先する設定で、UDP 候補を除外するフィルタではありません。
 - `Strict Exit Country Mode` は初期値 ON です。外部IP判定の国コードが requested country と一致しない candidate は捨てて次候補へ進みます。
+- `Admin Mode` は `Ask Every Time / Use Passwordless Sudo if Configured / Developer Manual Mode` の3種類です。初期値は `Ask Every Time` です。
 - real-connect は `/tmp/vpngate-oneclick-runtime/run_openvpn.sh` から OpenVPN をバックグラウンド起動します。
 - PID は `/tmp/vpngate-oneclick-runtime/openvpn.pid` で管理します。
 - Python wrapper の PID は `/tmp/vpngate-oneclick-runtime/wrapper.pid` で管理します。
@@ -87,6 +88,7 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - `Strict Exit Country Mode` で全候補が不一致だった場合は `Failed` になります。
 - `Failed` 後に `Current IPv4` / `Exit Country` が通常回線へ戻っても、それは `Connected` を意味しません。
 - mismatch 表示は `VPNGATE_RESULT status=connected` の成功時のみ使います。
+- Korea / Japan は比較的成功しやすい一方、United States は候補が少なく `Strict Exit Country Mode` ON では失敗しやすいです。
 - `Current IPv4` は `Check IPv4` 実行時と接続成功時に更新します。
 - `Disconnect` は PID ファイルを優先し、PID がない場合のみ fallback として `pkill openvpn` を使います。
 - 開発版では real-connect 前に runtime 由来プロセスを cleanup し、`1 app = 1 active VPN connection` に制限します。
@@ -95,6 +97,10 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - cleanup verification にはタイムアウトがあります。
 - verification が不確実またはタイムアウトした場合は warning 扱いで接続を続行します。
 - verification で runtime 由来プロセスの残存が明確に確認できた場合だけ接続を止めます。
+- `Use Passwordless Sudo if Configured` は `sudo -n` を使います。設定が無い場合はパスワードを聞かず、即失敗します。
+- `Developer Manual Mode` は `.ovpn` 生成と実行コマンド表示までで、実接続は行いません。
+- `Status: Connected ...` は `VPNGATE_RESULT status=connected` を受け取った場合にだけ表示します。
+- `VPNGATE_RESULT status=failed` の後は `Current IPv4` / `Exit Country` が通常回線へ戻っても `Connected mismatch` には戻しません。
 - アプリ経由の前に Python CLI 単体でも切り分けできます。
   - `sudo python3 vpngate_connect.py --country US --top 10 --connect --openvpn-path /opt/homebrew/sbin/openvpn`
   - `sudo python3 vpngate_connect.py --country KR --top 10 --connect --openvpn-path /opt/homebrew/sbin/openvpn`
@@ -146,6 +152,7 @@ python3 vpngate_connect.py --country JP --top 3 --connect --openvpn-path /opt/ho
 - `xcodebuild` はフル Xcode が選択されている前提です。この環境では Command Line Tools が active のため、`xcodebuild -list` / `xcodebuild build` は未確認の可能性があります。
 - real-connect 中の `Disconnect` は `osascript` / 管理者権限側の子プロセスまで完全には停止できない可能性があります。
 - `Disconnect` が完全でない場合は、OpenVPN 実行中の Terminal / プロセスを手動終了する必要があります。
+- `Force Cleanup` は runtime 由来の OpenVPN / wrapper 停止を best-effort で試み、UI を操作可能状態へ戻します。
 - 開発版の `Disconnect` は `pkill openvpn` を管理者権限で実行します。
 - この方式では、他の OpenVPN 接続もまとめて止める可能性があります。
 - real-connect 時の接続プロセス監視は開発版の暫定実装で、`osascript` とログ監視の制限があります。
@@ -159,6 +166,9 @@ python3 vpngate_connect.py --country JP --top 3 --connect --openvpn-path /opt/ho
 - うまく切れない場合は手動で `sudo pkill openvpn` を実行してください。
 - それでも wrapper が残る場合は `sudo pkill -f vpngate_connect.py` を最終手段として使ってください。
 - `Strict Exit Country Mode` が ON の場合、US のように候補数が少ない国は接続成功前に全候補が弾かれて失敗することがあります。
+- Passwordless Sudo は開発機専用です。sudoers 例:
+  `youruser ALL=(root) NOPASSWD: /bin/zsh`
+- この設定は危険性があり、正式版では推奨しません。
 - プロセス管理は正式版で privileged helper tool へ移行予定です。
 - このアプリは VPN Gate のボランティアサーバーを使うため、国・速度・死活は時点で変わります。
 

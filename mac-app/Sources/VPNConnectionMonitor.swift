@@ -104,14 +104,11 @@ final class VPNConnectionMonitor {
         if let baseline = context.preConnectIPv4,
            let currentIPv4,
            currentIPv4 != baseline {
-            return .connected(
-                requestedCountryCode: context.countryCode,
-                requestedCountryName: context.countryName,
-                exitIPv4: currentIPv4,
-                verifiedCountryCode: currentCountryCode(),
-                openvpnPID: currentPID(from: context.pidPath),
-                sourceLogPath: context.openvpnLogPath
+            VPNRuntimeService.appendText(
+                "monitor observed IPv4 change before VPNGATE_RESULT; keeping state as still-connecting\n",
+                toPath: context.launcherLogPath
             )
+            return .stillConnecting(ip: currentIPv4)
         }
 
         if logText.localizedCaseInsensitiveContains("no server")

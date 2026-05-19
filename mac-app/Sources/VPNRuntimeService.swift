@@ -353,12 +353,14 @@ struct VPNRuntimeService {
 
     func performRuntimeCleanup(
         scriptPaths: [String],
-        launcherLogPath: String
+        launcherLogPath: String,
+        adminMode: AdminMode
     ) -> CleanupReport {
         Self.appendText("cleanup command started\n", toPath: launcherLogPath)
-        let commandResult = Self.runAdminShellCommandDetailed(
+        let commandResult = Self.runPrivilegedShellCommandDetailed(
             shellCommand: runtimeCleanupCommand(scriptPaths: scriptPaths, launcherLogPath: launcherLogPath),
-            launcherLogPath: launcherLogPath
+            launcherLogPath: launcherLogPath,
+            adminMode: adminMode
         )
         if commandResult.succeeded {
             Self.appendText("cleanup command finished\n", toPath: launcherLogPath)
@@ -393,6 +395,10 @@ struct VPNRuntimeService {
     }
 
     func latestLog(in directory: URL) -> URL? {
+        latestFile(in: directory, pathExtension: "log")
+    }
+
+    func latestFile(in directory: URL, pathExtension: String) -> URL? {
         guard let urls = try? FileManager.default.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: [.contentModificationDateKey],
@@ -401,7 +407,7 @@ struct VPNRuntimeService {
             return nil
         }
         return urls
-            .filter { $0.pathExtension == "log" }
+            .filter { $0.pathExtension == pathExtension }
             .sorted {
                 let lhs = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                 let rhs = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
@@ -413,29 +419,73 @@ struct VPNRuntimeService {
     static func runAdminShellCommand(
         shellCommand: String,
         launcherLogPath: String,
+        adminMode: AdminMode,
         successLog: String,
         failureLog: String,
         completion: @escaping @MainActor (Bool) -> Void
     ) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let success = runAdminShellCommandSync(
+            let success = runPrivilegedShellCommandSync(
                 shellCommand: shellCommand,
                 launcherLogPath: launcherLogPath,
+                adminMode: adminMode,
                 successLog: successLog,
                 failureLog: failureLog
             )
             Task { @MainActor in
-                completion(success)
+                completion(success.succeeded)
             }
         }
     }
 
-    static func runAdminShellCommandSync(
+    static func runPrivilegedShellCommandSync(
         shellCommand: String,
         launcherLogPath: String,
+        adminMode: AdminMode,
         successLog: String,
         failureLog: String
-    ) -> Bool {
+    ) -> AdminCommandResult {
+        let result = runPrivilegedShellCommandDetailed(
+            shellCommand: shellCommand,
+            launcherLogPath: launcherLogPath,
+            adminMode: adminMode
+        )
+        if result.succeeded {
+            appendText(successLog, toPath: launcherLogPath)
+        } else {
+            appendText(failureLog, toPath: launcherLogPath)
+        }
+        return result
+    }
+
+    static func runPrivilegedShellCommandDetailed(
+        shellCommand: String,
+        launcherLogPath: String,
+        adminMode: AdminMode
+    ) -> AdminCommandResult {
+        switch adminMode {
+        case .askEveryTime:
+            return runAppleScriptCommandDetailed(
+                shellCommand: shellCommand,
+                launcherLogPath: launcherLogPath
+            )
+        case .passwordlessSudo:
+            return runPasswordlessSudoCommandDetailed(
+                shellCommand: shellCommand,
+                launcherLogPath: launcherLogPath
+            )
+        case .developerManual:
+            return AdminCommandResult(
+                succeeded: false,
+                message: "Developer Manual Mode does not run privileged commands automatically."
+            )
+        }
+    }
+
+    private static func runAppleScriptCommandDetailed(
+        shellCommand: String,
+        launcherLogPath: String
+    ) -> AdminCommandResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = ["-e", "do shell script \(appleScriptStringLiteral(shellCommand)) with administrator privileges"]
@@ -448,31 +498,28 @@ struct VPNRuntimeService {
             try process.run()
             process.waitUntilExit()
             if process.terminationStatus == 0 {
-                appendText(successLog, toPath: launcherLogPath)
-                return true
+                return AdminCommandResult(succeeded: true, message: nil)
             }
-            appendText(failureLog, toPath: launcherLogPath)
-            return false
+            return AdminCommandResult(succeeded: false, message: "non-zero exit")
         } catch {
             appendText("Error if any: \(error.localizedDescription)\n", toPath: launcherLogPath)
-            appendText(failureLog, toPath: launcherLogPath)
-            return false
+            return AdminCommandResult(succeeded: false, message: error.localizedDescription)
         }
     }
 
-    static func runAdminShellCommandDetailed(
+    private static func runPasswordlessSudoCommandDetailed(
         shellCommand: String,
         launcherLogPath: String
     ) -> AdminCommandResult {
         let process = Process()
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", "do shell script \(appleScriptStringLiteral(shellCommand)) with administrator privileges"]
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        process.arguments = ["-n", "/bin/zsh", "-lc", shellCommand]
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
-        appendText("osascript started\n", toPath: launcherLogPath)
+        appendText("passwordless sudo started\n", toPath: launcherLogPath)
 
         do {
             try process.run()
@@ -488,9 +535,15 @@ struct VPNRuntimeService {
             let message = [stdout, stderr]
                 .filter { !$0.isEmpty }
                 .joined(separator: " | ")
+            let normalizedMessage: String?
+            if process.terminationStatus != 0 {
+                normalizedMessage = "Passwordless sudo is not configured. Use Ask Every Time or see README_APP.md."
+            } else {
+                normalizedMessage = message.isEmpty ? nil : message
+            }
             return AdminCommandResult(
                 succeeded: process.terminationStatus == 0,
-                message: message.isEmpty ? nil : message
+                message: normalizedMessage
             )
         } catch {
             appendText("Error if any: \(error.localizedDescription)\n", toPath: launcherLogPath)

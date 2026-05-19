@@ -38,6 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var preferTCPItem: NSMenuItem?
     private var preferUDPItem: NSMenuItem?
     private var strictExitCountryItem: NSMenuItem?
+    private var adminModeChoiceItems: [AdminMode: NSMenuItem] = [:]
     private var showUnavailableItem: NSMenuItem?
 
     private let countries = [
@@ -197,6 +198,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         strictExitCountryItem = strictExitCountry
         menu.addItem(strictExitCountry)
 
+        let adminModeItem = NSMenuItem(title: "Admin Mode", action: nil, keyEquivalent: "")
+        adminModeItem.submenu = buildAdminModeMenu()
+        menu.addItem(adminModeItem)
+
         let showUnavailable = NSMenuItem(
             title: "Show unavailable countries",
             action: #selector(toggleShowUnavailableCountries(_:)),
@@ -236,6 +241,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.target = self
             item.representedObject = value
             candidateTimeoutChoiceItems[value] = item
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    private func buildAdminModeMenu() -> NSMenu {
+        let menu = NSMenu()
+        for mode in AdminMode.allCases {
+            let item = NSMenuItem(title: mode.menuTitle, action: #selector(selectAdminMode(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            adminModeChoiceItems[mode] = item
             menu.addItem(item)
         }
         return menu
@@ -286,6 +303,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.applyMenuState() }
             .store(in: &cancellables)
+        appState.$adminMode
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyMenuState() }
+            .store(in: &cancellables)
         appState.$showUnavailableCountries
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.applyMenuState() }
@@ -315,6 +336,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         preferTCPItem?.state = appState.preferTCP443 ? .on : .off
         preferUDPItem?.state = appState.preferUDP ? .on : .off
         strictExitCountryItem?.state = appState.strictExitCountryMode ? .on : .off
+        for (mode, item) in adminModeChoiceItems {
+            item.state = appState.adminMode == mode ? .on : .off
+        }
         showUnavailableItem?.state = appState.showUnavailableCountries ? .on : .off
 
         for country in countries {
@@ -423,6 +447,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc
     private func toggleStrictExitCountryMode(_ sender: NSMenuItem) {
         appState.setStrictExitCountryMode(!appState.strictExitCountryMode)
+        applyMenuState()
+    }
+
+    @objc
+    private func selectAdminMode(_ sender: NSMenuItem) {
+        guard let rawValue = sender.representedObject as? String,
+              let mode = AdminMode(rawValue: rawValue) else { return }
+        appState.setAdminMode(mode)
         applyMenuState()
     }
 
