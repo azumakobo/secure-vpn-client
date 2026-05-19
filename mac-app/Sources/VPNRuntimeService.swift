@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 enum CleanupResult {
     case success
@@ -19,7 +20,15 @@ struct AdminCommandResult {
     let message: String?
 }
 
+struct VerificationReport {
+    let remainingOpenVPN: Int
+    let remainingWrapper: Int
+    let isInconclusive: Bool
+    let message: String?
+}
+
 struct VPNRuntimeService {
+    private static let verificationTimeoutSeconds: TimeInterval = 3
     let baseURL = URL(fileURLWithPath: "/tmp/vpngate-oneclick-runtime", isDirectory: true)
 
     var generatedURL: URL {
@@ -226,64 +235,120 @@ struct VPNRuntimeService {
         return Int(text.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    func isPIDAlive(_ pid: Int) -> Bool {
+    private func runProcess(
+        executablePath: String,
+        arguments: [String],
+        timeoutSeconds: TimeInterval = Self.verificationTimeoutSeconds
+    ) -> (terminationStatus: Int32, stdout: String, stderr: String)? {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/ps")
-        process.arguments = ["-p", String(pid)]
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: executablePath)
+        process.arguments = arguments
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+        let group = DispatchGroup()
 
         do {
+            group.enter()
             try process.run()
-            process.waitUntilExit()
-            return process.terminationStatus == 0
+            DispatchQueue.global(qos: .utility).async {
+                process.waitUntilExit()
+                group.leave()
+            }
+            let waitResult = group.wait(timeout: .now() + timeoutSeconds)
+            if waitResult == .timedOut {
+                process.terminate()
+                Thread.sleep(forTimeInterval: 0.2)
+                if process.isRunning {
+                    _ = Darwin.kill(process.processIdentifier, SIGKILL)
+                }
+                return nil
+            }
+            let stdout = String(
+                decoding: stdoutPipe.fileHandleForReading.readDataToEndOfFile(),
+                as: UTF8.self
+            )
+            let stderr = String(
+                decoding: stderrPipe.fileHandleForReading.readDataToEndOfFile(),
+                as: UTF8.self
+            )
+            return (process.terminationStatus, stdout, stderr)
         } catch {
-            return false
+            return nil
         }
     }
 
-    func verifyRuntimeCleanup(scriptPaths: [String]) -> (remainingOpenVPN: Int, remainingWrapper: Int) {
-        let process = Process()
-        let outputPipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/bin/ps")
-        process.arguments = ["-axo", "pid=,command="]
-        process.standardOutput = outputPipe
-        process.standardError = Pipe()
+    func isPIDAlive(_ pid: Int) -> Bool? {
+        guard let result = runProcess(executablePath: "/bin/ps", arguments: ["-p", String(pid)]) else {
+            return nil
+        }
+        return result.terminationStatus == 0
+    }
 
-        let liveOpenVPNPID = readPID(from: pidURL).map(isPIDAlive) ?? false
-        let liveWrapperPID = readPID(from: wrapperPIDURL).map(isPIDAlive) ?? false
+    func verifyRuntimeCleanup(scriptPaths: [String], launcherLogPath: String) -> VerificationReport {
+        Self.appendText("cleanup verification command started\n", toPath: launcherLogPath)
+        let openvpnPID = readPID(from: pidURL)
+        let wrapperPID = readPID(from: wrapperPIDURL)
+        let liveOpenVPNPID = openvpnPID.flatMap(isPIDAlive)
+        let liveWrapperPID = wrapperPID.flatMap(isPIDAlive)
+        let pidCheckInconclusive =
+            (openvpnPID != nil && liveOpenVPNPID == nil) ||
+            (wrapperPID != nil && liveWrapperPID == nil)
 
-        do {
-            try process.run()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else {
-                return (
-                    remainingOpenVPN: liveOpenVPNPID ? 1 : 0,
-                    remainingWrapper: liveWrapperPID ? 1 : 0
-                )
-            }
-
-            let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
-            let text = String(decoding: data, as: UTF8.self)
-            let lines = text.split(separator: "\n").map(String.init)
-
-            let matchingOpenVPN = lines.filter { line in
-                line.contains("openvpn") && line.contains(generatedURL.path)
-            }.count
-            let matchingWrapper = lines.filter { line in
-                scriptPaths.contains(where: { line.contains($0) })
-            }.count
-
-            return (
-                remainingOpenVPN: matchingOpenVPN + (liveOpenVPNPID ? 1 : 0),
-                remainingWrapper: matchingWrapper + (liveWrapperPID ? 1 : 0)
-            )
-        } catch {
-            return (
-                remainingOpenVPN: liveOpenVPNPID ? 1 : 0,
-                remainingWrapper: liveWrapperPID ? 1 : 0
+        guard let result = runProcess(executablePath: "/bin/ps", arguments: ["-axo", "pid=,command="]) else {
+            Self.appendText("cleanup verification timed out\n", toPath: launcherLogPath)
+            let remainingOpenVPN = (liveOpenVPNPID == true) ? 1 : 0
+            let remainingWrapper = (liveWrapperPID == true) ? 1 : 0
+            return VerificationReport(
+                remainingOpenVPN: remainingOpenVPN,
+                remainingWrapper: remainingWrapper,
+                isInconclusive: pidCheckInconclusive || (remainingOpenVPN == 0 && remainingWrapper == 0),
+                message: "verification timed out"
             )
         }
+
+        if result.terminationStatus != 0 {
+            let errorText = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            Self.appendText(
+                "cleanup verification error: \(errorText.isEmpty ? "ps returned non-zero" : errorText)\n",
+                toPath: launcherLogPath
+            )
+            let remainingOpenVPN = (liveOpenVPNPID == true) ? 1 : 0
+            let remainingWrapper = (liveWrapperPID == true) ? 1 : 0
+            return VerificationReport(
+                remainingOpenVPN: remainingOpenVPN,
+                remainingWrapper: remainingWrapper,
+                isInconclusive: pidCheckInconclusive || (remainingOpenVPN == 0 && remainingWrapper == 0),
+                message: errorText.isEmpty ? "ps returned non-zero" : errorText
+            )
+        }
+
+        Self.appendText("cleanup verification command finished\n", toPath: launcherLogPath)
+        let text = result.stdout
+        let lines = text.split(separator: "\n").map(String.init)
+
+        let matchingOpenVPN = lines.filter { line in
+            line.contains("openvpn") && line.contains(generatedURL.path)
+        }.count
+        let matchingWrapper = lines.filter { line in
+            scriptPaths.contains(where: { line.contains($0) })
+        }.count
+
+        let remainingOpenVPN = matchingOpenVPN + ((liveOpenVPNPID == true) ? 1 : 0)
+        let remainingWrapper = matchingWrapper + ((liveWrapperPID == true) ? 1 : 0)
+        let isInconclusive = pidCheckInconclusive
+
+        if isInconclusive {
+            Self.appendText("cleanup verification error: pid liveness check timed out\n", toPath: launcherLogPath)
+        }
+
+        return VerificationReport(
+            remainingOpenVPN: remainingOpenVPN,
+            remainingWrapper: remainingWrapper,
+            isInconclusive: isInconclusive,
+            message: isInconclusive ? "pid liveness check timed out" : nil
+        )
     }
 
     func performRuntimeCleanup(
@@ -305,11 +370,14 @@ struct VPNRuntimeService {
             Self.appendText("cleanup command nonzero but continuing to verification\n", toPath: launcherLogPath)
         }
         Self.appendText("cleanup verification started\n", toPath: launcherLogPath)
-        let verification = verifyRuntimeCleanup(scriptPaths: scriptPaths)
+        let verification = verifyRuntimeCleanup(scriptPaths: scriptPaths, launcherLogPath: launcherLogPath)
         let hasRemaining = verification.remainingOpenVPN > 0 || verification.remainingWrapper > 0
         let result: CleanupResult
         if hasRemaining {
             result = .failed("remaining runtime process found")
+        } else if verification.isInconclusive {
+            Self.appendText("cleanup verification inconclusive; treating as warning\n", toPath: launcherLogPath)
+            result = .warning(verification.message ?? "cleanup verification inconclusive")
         } else if commandResult.succeeded {
             result = .success
         } else {

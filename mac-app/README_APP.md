@@ -89,6 +89,9 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - 開発版では real-connect 前に runtime 由来プロセスを cleanup し、`1 app = 1 active VPN connection` に制限します。
 - cleanup は best-effort です。対象 PID / プロセス / ファイルが存在しない場合は成功扱いです。
 - 接続を止めるのは、cleanup 後も runtime 由来の `openvpn` または `vpngate_connect.py` が残っている場合だけです。
+- cleanup verification にはタイムアウトがあります。
+- verification が不確実またはタイムアウトした場合は warning 扱いで接続を続行します。
+- verification で runtime 由来プロセスの残存が明確に確認できた場合だけ接続を止めます。
 - アプリ経由の前に Python CLI 単体でも切り分けできます。
   - `sudo python3 vpngate_connect.py --country US --top 10 --connect --openvpn-path /opt/homebrew/sbin/openvpn`
   - `sudo python3 vpngate_connect.py --country KR --top 10 --connect --openvpn-path /opt/homebrew/sbin/openvpn`

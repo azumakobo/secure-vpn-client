@@ -476,7 +476,7 @@ final class AppState: ObservableObject {
                     VPNRuntimeService.appendText("cleanup did not block connection\n", toPath: context.launcherLogPath)
                 case .warning:
                     VPNRuntimeService.appendText("pre-connect cleanup result=warning\n", toPath: context.launcherLogPath)
-                    VPNRuntimeService.appendText("proceeding with connection despite cleanup warnings\n", toPath: context.launcherLogPath)
+                    VPNRuntimeService.appendText("proceeding with connection despite cleanup verification warning\n", toPath: context.launcherLogPath)
                     VPNRuntimeService.appendText("cleanup did not block connection\n", toPath: context.launcherLogPath)
                 case .failed:
                     VPNRuntimeService.appendText("pre-connect cleanup result=failed\n", toPath: context.launcherLogPath)
