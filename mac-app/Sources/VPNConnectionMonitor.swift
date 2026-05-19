@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 struct ConnectionMonitorContext: Sendable {
     let countryCode: String
@@ -21,7 +22,7 @@ enum MonitorEvent: Sendable {
         sourceLogPath: String
     )
     case disconnected(ip: String?)
-    case failed(message: String, sourceLogPath: String)
+    case failed(message: String, sourceLogPath: String, isExplicitResult: Bool)
     case logUpdated
     case timeout
     case stillConnecting(ip: String?)
@@ -50,7 +51,7 @@ final class VPNConnectionMonitor {
                         }
                     } catch {
                         VPNRuntimeService.appendText("monitor error: \(error.localizedDescription)\n", toPath: context.launcherLogPath)
-                        continuation.yield(.failed(message: "Connection monitor error", sourceLogPath: context.openvpnLogPath))
+                        continuation.yield(.failed(message: "Connection monitor error", sourceLogPath: context.openvpnLogPath, isExplicitResult: false))
                         break
                     }
                     pollCount += 1
@@ -81,6 +82,8 @@ final class VPNConnectionMonitor {
         let logText = (try? String(contentsOfFile: context.openvpnLogPath, encoding: .utf8)) ?? ""
         let currentIPv4 = currentIPv4Address()
         let pidExists = FileManager.default.fileExists(atPath: context.pidPath)
+        let openvpnPID = currentPID(from: context.pidPath)
+        let openvpnPIDAlive = openvpnPID.map(isPIDAlive) ?? false
 
         if let result = parseResultLine(from: logText) {
             if result.status == "connected" {
@@ -96,7 +99,8 @@ final class VPNConnectionMonitor {
             if result.status == "failed" {
                 return .failed(
                     message: failureMessage(from: result, context: context),
-                    sourceLogPath: context.openvpnLogPath
+                    sourceLogPath: context.openvpnLogPath,
+                    isExplicitResult: true
                 )
             }
         }
@@ -113,17 +117,25 @@ final class VPNConnectionMonitor {
 
         if logText.localizedCaseInsensitiveContains("no server")
             || logText.localizedCaseInsensitiveContains("見つかりませんでした") {
+            guard !pidExists && !openvpnPIDAlive else {
+                return .logUpdated
+            }
             return .failed(
                 message: "Failed: no OpenVPN server available for \(context.countryName)",
-                sourceLogPath: context.openvpnLogPath
+                sourceLogPath: context.openvpnLogPath,
+                isExplicitResult: false
             )
         }
 
         if logText.localizedCaseInsensitiveContains("all ")
             && logText.localizedCaseInsensitiveContains(" candidates failed") {
+            guard !pidExists && !openvpnPIDAlive else {
+                return .logUpdated
+            }
             return .failed(
                 message: "Failed: all \(context.topCandidates) \(context.countryName) candidates failed. Try Refresh Server List or increase Top Candidates.",
-                sourceLogPath: context.openvpnLogPath
+                sourceLogPath: context.openvpnLogPath,
+                isExplicitResult: false
             )
         }
 
@@ -131,9 +143,13 @@ final class VPNConnectionMonitor {
             || logText.localizedCaseInsensitiveContains("authentication failed")
             || logText.localizedCaseInsensitiveContains("tls error")
             || logText.localizedCaseInsensitiveContains("failed") {
+            guard !pidExists && !openvpnPIDAlive else {
+                return .logUpdated
+            }
             return .failed(
                 message: "Failed: all \(context.topCandidates) \(context.countryName) candidates failed. Try Refresh Server List or increase Top Candidates.",
-                sourceLogPath: context.openvpnLogPath
+                sourceLogPath: context.openvpnLogPath,
+                isExplicitResult: false
             )
         }
 
@@ -224,6 +240,10 @@ final class VPNConnectionMonitor {
     private static func currentPID(from pidPath: String) -> Int? {
         guard let text = try? String(contentsOfFile: pidPath, encoding: .utf8) else { return nil }
         return Int(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private static func isPIDAlive(_ pid: Int) -> Bool {
+        Darwin.kill(pid_t(pid), 0) == 0
     }
 
     private static func currentCountryCode() -> String? {

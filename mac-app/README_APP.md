@@ -101,6 +101,8 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - `Developer Manual Mode` は `.ovpn` 生成と実行コマンド表示までで、実接続は行いません。
 - `Status: Connected ...` は `VPNGATE_RESULT status=connected` を受け取った場合にだけ表示します。
 - `VPNGATE_RESULT status=failed` の後は `Current IPv4` / `Exit Country` が通常回線へ戻っても `Connected mismatch` には戻しません。
+- UI 状態は current runtime log の `VPNGATE_RESULT` を優先します。
+- 古い runtime log 由来の monitor event は無視します。
 - アプリ経由の前に Python CLI 単体でも切り分けできます。
   - `sudo python3 vpngate_connect.py --country US --top 10 --connect --openvpn-path /opt/homebrew/sbin/openvpn`
   - `sudo python3 vpngate_connect.py --country KR --top 10 --connect --openvpn-path /opt/homebrew/sbin/openvpn`

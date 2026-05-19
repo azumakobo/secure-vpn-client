@@ -91,6 +91,7 @@ final class AppState: ObservableObject {
     private var monitorConsumerTask: Task<Void, Never>?
     private var connectionState: ConnectionState = .idle
     private var failedRuntimeLogPath: String?
+    private var acceptedConnectedRuntimeLogPath: String?
 
     private let sourceFileURL = URL(fileURLWithPath: #filePath)
     private let runtimeService = VPNRuntimeService()
@@ -683,6 +684,7 @@ final class AppState: ObservableObject {
     ) {
         stopConnectionMonitor()
         failedRuntimeLogPath = nil
+        acceptedConnectedRuntimeLogPath = nil
         let context = ConnectionMonitorContext(
             countryCode: countryCode,
             countryName: countryName,
@@ -714,14 +716,14 @@ final class AppState: ObservableObject {
         switch event {
         case .connected(let requestedCountryCode, let requestedCountryName, let exitIPv4, let verifiedCountryCode, let openvpnPID, let sourceLogPath):
             guard currentOpenVPNLogURL?.path == sourceLogPath else {
-                appendText("monitor event: connected ignored due to stale log path\n", to: launcherLogURL)
+                appendText("monitor event ignored because log path is stale\n", to: launcherLogURL)
                 return
             }
             guard failedRuntimeLogPath != sourceLogPath else {
                 appendText("monitor event: connected ignored after failed result\n", to: launcherLogURL)
                 return
             }
-            appendText("monitor event: connected\n", to: launcherLogURL)
+            appendText("monitor connected accepted from current log\n", to: launcherLogURL)
             let resolvedIPv4 = exitIPv4 ?? currentIPv4
             currentIPv4 = resolvedIPv4
             self.verifiedExitCountryCode = verifiedCountryCode
@@ -733,6 +735,7 @@ final class AppState: ObservableObject {
             pendingCountryCode = nil
             pendingCountryName = nil
             isProcessRunning = false
+            acceptedConnectedRuntimeLogPath = sourceLogPath
             connectionState = .connected(
                 requestedCountryCode: requestedCountryCode,
                 requestedCountryName: requestedCountryName,
@@ -746,6 +749,7 @@ final class AppState: ObservableObject {
                 updateStatus("Connected to \(requestedCountryName)")
             }
             refreshExitVerification()
+            stopConnectionMonitor()
             if !didNotifyConnected {
                 didNotifyConnected = true
                 showAlert(title: "Connected", message: "Connected. Check IPv4 with curl -4 if needed.")
@@ -767,12 +771,20 @@ final class AppState: ObservableObject {
             connectionState = .disconnected
             updateStatus("Disconnected")
             stopConnectionMonitor()
-        case .failed(let message, let sourceLogPath):
+        case .failed(let message, let sourceLogPath, let isExplicitResult):
             guard currentOpenVPNLogURL?.path == sourceLogPath else {
-                appendText("monitor event: failed ignored due to stale log path\n", to: launcherLogURL)
+                appendText("monitor event ignored because log path is stale\n", to: launcherLogURL)
                 return
             }
-            appendText("monitor event: failed\n", to: launcherLogURL)
+            guard acceptedConnectedRuntimeLogPath != sourceLogPath else {
+                appendText("monitor failed ignored because connected already accepted\n", to: launcherLogURL)
+                return
+            }
+            if !isExplicitResult, let pid = readOpenVPNPID(), confirmPIDAlive(pid) {
+                appendText("monitor failed ignored because openvpn pid is still alive\n", to: launcherLogURL)
+                return
+            }
+            appendText("monitor failed accepted from current log\n", to: launcherLogURL)
             failedRuntimeLogPath = sourceLogPath
             connectedCountryCode = nil
             connectedCountryName = nil
@@ -1103,6 +1115,7 @@ final class AppState: ObservableObject {
         currentProcess = nil
         currentOpenVPNLogURL = nil
         failedRuntimeLogPath = nil
+        acceptedConnectedRuntimeLogPath = nil
         connectedCountryCode = nil
         connectedCountryName = nil
         if clearRequest {
@@ -1130,6 +1143,10 @@ final class AppState: ObservableObject {
                 self.verifiedExitCountryCode = countryCode
             }
         } onFailure: { }
+    }
+
+    private func confirmPIDAlive(_ pid: Int) -> Bool {
+        kill(pid_t(pid), 0) == 0
     }
 
     private func handleDryRunTermination(_ process: Process) {
