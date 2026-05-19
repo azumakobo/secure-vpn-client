@@ -5,6 +5,7 @@ import SwiftUI
 struct CountryOption {
     let name: String
     let code: String
+    let totalCount: Int
 }
 
 @main
@@ -40,24 +41,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var strictExitCountryItem: NSMenuItem?
     private var adminModeChoiceItems: [AdminMode: NSMenuItem] = [:]
     private var showUnavailableItem: NSMenuItem?
-
-    private let countries = [
-        CountryOption(name: "Japan", code: "JP"),
-        CountryOption(name: "United States", code: "US"),
-        CountryOption(name: "Korea", code: "KR"),
-        CountryOption(name: "Taiwan", code: "TW"),
-        CountryOption(name: "Singapore", code: "SG"),
-        CountryOption(name: "Thailand", code: "TH"),
-        CountryOption(name: "Viet Nam", code: "VN"),
-        CountryOption(name: "Germany", code: "DE"),
-        CountryOption(name: "United Kingdom", code: "GB"),
-        CountryOption(name: "Canada", code: "CA"),
-        CountryOption(name: "Australia", code: "AU"),
-        CountryOption(name: "France", code: "FR"),
-        CountryOption(name: "Netherlands", code: "NL"),
-        CountryOption(name: "Romania", code: "RO"),
-        CountryOption(name: "India", code: "IN"),
-    ]
+    private var countrySectionStartItem: NSMenuItem?
+    private var countrySectionEndItem: NSMenuItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -131,17 +116,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
-        for country in countries {
-            let item = NSMenuItem(
-                title: country.name,
-                action: #selector(handleCountrySelection(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.representedObject = country
-            countryMenuItems[country.code] = item
-            menu.addItem(item)
-        }
+        let countryStartItem = NSMenuItem.separator()
+        menu.addItem(countryStartItem)
+        countrySectionStartItem = countryStartItem
+
+        let countryEndItem = NSMenuItem.separator()
+        menu.addItem(countryEndItem)
+        countrySectionEndItem = countryEndItem
 
         menu.addItem(.separator())
 
@@ -315,6 +296,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.applyMenuState() }
             .store(in: &cancellables)
+        appState.$availableCountries
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyMenuState() }
+            .store(in: &cancellables)
         appState.$isProcessRunning
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.applyMenuState() }
@@ -322,6 +307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func applyMenuState() {
+        rebuildCountryMenuItems()
         statusMenuItem?.title = "Status: \(appState.statusMessage)"
         requestedMenuItem?.title = "Requested: \(appState.requestedCountryName ?? "None")"
         ipv4MenuItem?.title = "Current IPv4: \(appState.currentIPv4)"
@@ -341,27 +327,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         showUnavailableItem?.state = appState.showUnavailableCountries ? .on : .off
 
-        for country in countries {
-            guard let item = countryMenuItems[country.code] else { continue }
-            let isConnected = appState.connectedCountryCode == country.code
-            let availability = appState.countryAvailability[country.code]
+        for (countryCode, item) in countryMenuItems {
+            let isConnected = appState.connectedCountryCode == countryCode
+            let availability = appState.countryAvailability[countryCode]
+            let countryName = (item.representedObject as? CountryOption)?.name ?? availability?.countryName ?? countryCode
             let countSuffix = availability.map { " (\($0.totalCount))" } ?? ""
             let verifiedExitSuffix: String
             if isConnected,
                let verifiedExit = appState.verifiedExitCountryCode,
-               verifiedExit != country.code {
+               verifiedExit != countryCode {
                 verifiedExitSuffix = " (Exit: \(verifiedExit))"
             } else {
                 verifiedExitSuffix = ""
             }
             if isConnected {
-                item.title = "\(country.name) — Disconnect\(countSuffix)\(verifiedExitSuffix)"
+                item.title = "\(countryName) — Disconnect\(countSuffix)\(verifiedExitSuffix)"
             } else if let availability, availability.totalCount == 0 {
-                item.title = "\(country.name) — No server"
+                item.title = "\(countryName) — No server"
             } else if let availability {
-                item.title = "\(country.name) — Connect (\(availability.totalCount))"
+                item.title = "\(countryName) — Connect (\(availability.totalCount))"
             } else {
-                item.title = "\(country.name) — Connect"
+                item.title = "\(countryName) — Connect"
             }
             item.state = isConnected ? .on : .off
             let isUnavailable = availability?.totalCount == 0
@@ -370,6 +356,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.isHidden = !appState.showUnavailableCountries && isUnavailable && !isConnected
         }
         logMenuRebuilt()
+    }
+
+    private func rebuildCountryMenuItems() {
+        guard let menu,
+              let countrySectionStartItem,
+              let countrySectionEndItem else { return }
+        let startIndex = menu.index(of: countrySectionStartItem)
+        let endIndex = menu.index(of: countrySectionEndItem)
+        guard startIndex >= 0, endIndex >= 0 else { return }
+
+        if endIndex > startIndex + 1 {
+            for index in stride(from: endIndex - 1, through: startIndex + 1, by: -1) {
+                menu.removeItem(at: index)
+            }
+        }
+        countryMenuItems.removeAll()
+
+        var countryOptions = appState.availableCountries
+        if let connectedCode = appState.connectedCountryCode,
+           !countryOptions.contains(where: { $0.countryCode == connectedCode }) {
+            countryOptions.append(
+                CountryAvailability(
+                    countryCode: connectedCode,
+                    countryName: appState.connectedCountryName ?? connectedCode,
+                    totalCount: 0,
+                    tcpCount: 0,
+                    udpCount: 0,
+                    bestScore: 0,
+                    bestPing: 0,
+                    bestSpeed: 0
+                )
+            )
+        }
+
+        let visibleCountries = countryOptions.filter {
+            appState.showUnavailableCountries || $0.totalCount > 0 || $0.countryCode == appState.connectedCountryCode
+        }
+        var insertIndex = startIndex + 1
+        for availability in visibleCountries {
+            let option = CountryOption(
+                name: availability.countryName,
+                code: availability.countryCode,
+                totalCount: availability.totalCount
+            )
+            let item = NSMenuItem(
+                title: availability.countryName,
+                action: #selector(handleCountrySelection(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = option
+            countryMenuItems[availability.countryCode] = item
+            menu.insertItem(item, at: insertIndex)
+            insertIndex += 1
+        }
     }
 
     private func logMenuRebuilt() {

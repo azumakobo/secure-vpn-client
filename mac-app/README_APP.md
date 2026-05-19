@@ -54,6 +54,7 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 `Requested:` にはユーザーが押した国を表示し、`Exit Country:` には検証済みの出口国コードを表示します。  
 `Dry Run Mode` だけは `Settings...` 内でチェックマーク付き ON/OFF を示します。
 `Refresh Server List` を押すと VPN Gate CSV を再取得し、各国の候補数を表示します。  
+国リストは VPN Gate CSV から `OpenVPN_ConfigData_Base64` がある候補だけを自動集計し、候補数の多い順に並べます。  
 候補数が 0 の国は `No server` と表示され、`Show unavailable countries` の設定に応じて表示または非表示にできます。
 
 ## Python エンジン連携
@@ -81,6 +82,8 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - background 処理は `Sendable` な context だけを扱い、UI 更新は MainActor に戻して行います。
 - Requested country と verified exit country は一致しない場合があります。
 - VPN Gate の `CountryShort` は登録国であり、実際の外部IP判定と一致しない場合があります。
+- VPN Gate Web 一覧とアプリ一覧は完全一致しない場合があります。アプリは OpenVPN 設定を含む候補だけを表示対象にします。
+- Russia / India / Ukraine / Hong Kong / Taiwan / Viet Nam / Thailand なども、CSV 上に OpenVPN 候補があれば表示されます。
 - VPN Gate の出口 IP 所在地は `ipinfo.io` など外部 IP 判定サービスに依存するため、表示は近似値です。
 - United States は候補数が少ない時があり、外部IP判定では `GB` / `JP` / `KR` などに見える場合があります。
 - `Strict Exit Country Mode` を ON にすると、このような candidate は失敗扱いで次候補へ進みます。
@@ -89,6 +92,7 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - `Failed` 後に `Current IPv4` / `Exit Country` が通常回線へ戻っても、それは `Connected` を意味しません。
 - mismatch 表示は `VPNGATE_RESULT status=connected` の成功時のみ使います。
 - Korea / Japan は比較的成功しやすい一方、United States は候補が少なく `Strict Exit Country Mode` ON では失敗しやすいです。
+- 候補数が少ない国、特に 1 件しかない国は接続失敗しやすいです。
 - `Current IPv4` は `Check IPv4` 実行時と接続成功時に更新します。
 - `Disconnect` は PID ファイルを優先し、PID がない場合のみ fallback として `pkill openvpn` を使います。
 - 開発版では real-connect 前に runtime 由来プロセスを cleanup し、`1 app = 1 active VPN connection` に制限します。

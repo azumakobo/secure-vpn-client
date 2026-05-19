@@ -40,8 +40,11 @@ struct CountryAvailability: Equatable {
     let countryCode: String
     let countryName: String
     let totalCount: Int
-    let tcp443Count: Int
+    let tcpCount: Int
     let udpCount: Int
+    let bestScore: Int
+    let bestPing: Int
+    let bestSpeed: Int
 }
 
 enum ConnectionState {
@@ -72,7 +75,7 @@ final class AppState: ObservableObject {
     @Published var preferUDP = false
     @Published var strictExitCountryMode = true
     @Published var adminMode: AdminMode = .askEveryTime
-    @Published var showUnavailableCountries = true
+    @Published var showUnavailableCountries = false
     @Published var requestedCountryCode: String?
     @Published var requestedCountryName: String?
     @Published var connectedCountryCode: String?
@@ -80,6 +83,7 @@ final class AppState: ObservableObject {
     @Published var verifiedExitCountryCode: String?
     @Published var openvpnPID: Int?
     @Published var countryAvailability: [String: CountryAvailability] = [:]
+    @Published var availableCountries: [CountryAvailability] = []
 
     private var currentProcess: Process?
     private var currentLogFileURL: URL?
@@ -382,7 +386,11 @@ final class AppState: ObservableObject {
                 )
                 Task { @MainActor in
                     if process.terminationStatus == 0 {
-                        self.countryAvailability = self.parseCountryStats(stdout)
+                        let parsedCountries = self.parseCountryStats(stdout)
+                        self.availableCountries = parsedCountries
+                        self.countryAvailability = Dictionary(
+                            uniqueKeysWithValues: parsedCountries.map { ($0.countryCode, $0) }
+                        )
                         self.updateStatus(preservedStatus == "Refreshing server list..." ? "Idle" : preservedStatus)
                     } else {
                         self.appendText(stderr, to: self.launcherLogURL)
@@ -1221,8 +1229,8 @@ final class AppState: ObservableObject {
         AppState.buildPythonArguments(context: context, includeConnect: true).joined(separator: " ")
     }
 
-    private func parseCountryStats(_ output: String) -> [String: CountryAvailability] {
-        var mapping: [String: CountryAvailability] = [:]
+    private func parseCountryStats(_ output: String) -> [CountryAvailability] {
+        var items: [CountryAvailability] = []
         for rawLine in output.split(separator: "\n") {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty || line.hasPrefix("ログ:") {
@@ -1234,11 +1242,14 @@ final class AppState: ObservableObject {
                 countryCode: fields[0],
                 countryName: fields[1],
                 totalCount: Int(fields[2]) ?? 0,
-                tcp443Count: Int(fields[3]) ?? 0,
-                udpCount: Int(fields[4]) ?? 0
+                tcpCount: Int(fields[3]) ?? 0,
+                udpCount: Int(fields[4]) ?? 0,
+                bestScore: fields.count > 5 ? (Int(fields[5]) ?? 0) : 0,
+                bestPing: fields.count > 6 ? (Int(fields[6]) ?? 0) : 0,
+                bestSpeed: fields.count > 7 ? (Int(fields[7]) ?? 0) : 0
             )
-            mapping[item.countryCode] = item
+            items.append(item)
         }
-        return mapping
+        return items
     }
 }

@@ -69,8 +69,11 @@ class CountryStats:
     country_short: str
     country_long: str
     total_count: int
-    tcp443_count: int
+    tcp_count: int
     udp_count: int
+    best_score: int
+    best_ping: int
+    best_speed: int
 
 
 @dataclass
@@ -273,6 +276,26 @@ def parse_int(value: Optional[str]) -> int:
         return 0
 
 
+def normalize_country_identity(country_code: str, country_name: str) -> tuple[str, str]:
+    normalized_code = (country_code or "").strip().upper()
+    normalized_name = (country_name or "").strip()
+    overrides = {
+        "US": "United States",
+        "KR": "Korea Republic of",
+        "RU": "Russian Federation",
+        "IN": "India",
+        "VN": "Viet Nam",
+        "TW": "Taiwan",
+        "HK": "Hong Kong",
+        "TH": "Thailand",
+        "JP": "Japan",
+        "UA": "Ukraine",
+    }
+    if normalized_code in overrides:
+        return normalized_code, overrides[normalized_code]
+    return normalized_code, normalized_name or normalized_code
+
+
 def decode_openvpn_config(config_b64: str) -> str:
     try:
         decoded = base64.b64decode(config_b64, validate=True)
@@ -357,8 +380,9 @@ def list_countries(records: Sequence[ServerRecord]) -> List[tuple[str, str]]:
     mapping = {}
     for record in records:
         if record.country_short and record.country_long:
-            mapping[record.country_short] = record.country_long
-    return sorted(mapping.items())
+            code, name = normalize_country_identity(record.country_short, record.country_long)
+            mapping[code] = name
+    return sorted(mapping.items(), key=lambda item: item[1])
 
 
 def list_country_stats(
@@ -371,28 +395,36 @@ def list_country_stats(
         if not record.country_short or not record.country_long:
             continue
         config_text = decode_openvpn_config(record.openvpn_config_b64)
-        supports_tcp_443, supports_udp = detect_transport_support(config_text)
-        stats = mapping.get(record.country_short)
+        supports_tcp, supports_udp = detect_transport_support(config_text)
+        code, name = normalize_country_identity(record.country_short, record.country_long)
+        stats = mapping.get(code)
         if stats is None:
             stats = CountryStats(
-                country_short=record.country_short,
-                country_long=record.country_long,
+                country_short=code,
+                country_long=name,
                 total_count=0,
-                tcp443_count=0,
+                tcp_count=0,
                 udp_count=0,
+                best_score=0,
+                best_ping=0,
+                best_speed=0,
             )
-            mapping[record.country_short] = stats
+            mapping[code] = stats
         stats.total_count += 1
-        if supports_tcp_443:
-            stats.tcp443_count += 1
+        if supports_tcp:
+            stats.tcp_count += 1
         if supports_udp:
             stats.udp_count += 1
-    return sorted(mapping.values(), key=lambda item: item.country_short)
+        stats.best_score = max(stats.best_score, record.score)
+        stats.best_speed = max(stats.best_speed, record.speed)
+        if record.ping > 0:
+            stats.best_ping = record.ping if stats.best_ping == 0 else min(stats.best_ping, record.ping)
+    return sorted(mapping.values(), key=lambda item: (-item.total_count, item.country_long, item.country_short))
 
 
 def detect_transport_support(config_text: str) -> tuple[bool, bool]:
     metadata = extract_ovpn_metadata(config_text)
-    return bool(metadata["supports_tcp_443"]), bool(metadata["supports_udp"])
+    return bool(metadata["supports_tcp"]), bool(metadata["supports_udp"])
 
 
 def extract_ovpn_metadata(config_text: str) -> dict[str, object]:
@@ -414,7 +446,8 @@ def extract_ovpn_metadata(config_text: str) -> dict[str, object]:
             remote_host = parts[1]
             remote_port = parts[2]
 
-    supports_tcp_443 = proto_value.startswith("tcp") and remote_port == "443"
+    supports_tcp = proto_value.startswith("tcp")
+    supports_tcp_443 = supports_tcp and remote_port == "443"
     supports_udp = proto_value.startswith("udp")
     if proto_value.startswith("tcp"):
         displayed_protocol = "TCP"
@@ -429,6 +462,7 @@ def extract_ovpn_metadata(config_text: str) -> dict[str, object]:
         "remote_lines": remote_lines,
         "remote_host": remote_host,
         "remote_port": remote_port,
+        "supports_tcp": supports_tcp,
         "supports_tcp_443": supports_tcp_443,
         "supports_udp": supports_udp,
     }
@@ -969,7 +1003,8 @@ def main() -> int:
             ):
                 print(
                     f"{item.country_short}\t{item.country_long}\t"
-                    f"{item.total_count}\t{item.tcp443_count}\t{item.udp_count}"
+                    f"{item.total_count}\t{item.tcp_count}\t{item.udp_count}\t"
+                    f"{item.best_score}\t{item.best_ping}\t{item.best_speed}"
                 )
             print(f"\nログ: {log_path}")
             return 0
