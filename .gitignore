@@ -8,3 +8,4 @@ mac-app/.build/
 mac-app/.swiftpm/
 mac-app/VPNGateOneClick.app/
 mac-app/dist/
+mac-app.zip

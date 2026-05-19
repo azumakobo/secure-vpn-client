@@ -26,6 +26,9 @@ VPNGateOneClick インストール手順
 5. 起動方法
 - Applications から VPNGateOneClick.app を開きます。
 - Gatekeeper 警告が出る場合は右クリックして「開く」を使ってください。
+- インストール確認:
+  ls -ld /Applications/VPNGateOneClick.app
+  open /Applications/VPNGateOneClick.app
 
 6. アンインストール
 - sudo rm -rf /Applications/VPNGateOneClick.app

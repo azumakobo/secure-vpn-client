@@ -111,6 +111,9 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - heuristic failed は遅延付きの補助判定であり、`VPNGATE_RESULT` より優先しません。
 - `build_app.sh` は `.app` を生成し、`AppIcon.icns`、`vpngate_connect.py`、`Info.plist` を bundle に配置します。
 - `package_app.sh` は未署名・未公証の `.pkg` を `dist/` に生成します。インストール先は `/Applications/VPNGateOneClick.app` です。
+- インストール確認:
+  `ls -ld /Applications/VPNGateOneClick.app`
+  `open /Applications/VPNGateOneClick.app`
 - `install_dependencies.sh` は Homebrew と OpenVPN の準備を補助します。
 - 他の Mac では `/opt/homebrew/sbin/openvpn` を前提とします。未導入なら `brew install openvpn` が必要です。
 - 初回起動時は Gatekeeper 警告により、右クリックして `開く` が必要になる場合があります。

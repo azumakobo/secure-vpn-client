@@ -14,9 +14,15 @@ DEPENDENCY_SCRIPT="$SCRIPT_DIR/install_dependencies.sh"
 
 ./build_app.sh
 
-rm -rf "$PKG_ROOT" "$PKG_PATH"
-mkdir -p "$PKG_ROOT/Applications" "$DIST_DIR"
-cp -R "$APP_BUNDLE" "$PKG_ROOT/Applications/$APP_NAME.app"
+if [[ -e "$PKG_ROOT" ]]; then
+  chmod -R u+w "$PKG_ROOT" 2>/dev/null || true
+  if ! rm -rf "$PKG_ROOT" 2>/dev/null; then
+    mv "$PKG_ROOT" "$DIST_DIR/pkgroot-stale-$(date +%Y%m%d_%H%M%S)"
+  fi
+fi
+rm -f "$PKG_PATH"
+mkdir -p "$PKG_ROOT" "$DIST_DIR"
+cp -R "$APP_BUNDLE" "$PKG_ROOT/$APP_NAME.app"
 cp "$DEPENDENCY_SCRIPT" "$DIST_DIR/install_dependencies.sh"
 chmod +x "$DIST_DIR/install_dependencies.sh"
 cp "$SCRIPT_DIR/README_APP.md" "$DIST_DIR/README_APP.md"
@@ -27,7 +33,7 @@ pkgbuild \
   --root "$PKG_ROOT" \
   --identifier "local.azumakobo.${APP_NAME}" \
   --version "$VERSION" \
-  --install-location "/" \
+  --install-location "/Applications" \
   "$PKG_PATH"
 
 echo "Created pkg: $PKG_PATH"
