@@ -109,6 +109,14 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - 古い runtime log 由来の monitor event は無視します。
 - `Initialization Sequence Completed` がある log は、明示的な `VPNGATE_RESULT status=failed` が無い限り成功寄りに扱います。
 - heuristic failed は遅延付きの補助判定であり、`VPNGATE_RESULT` より優先しません。
+- `build_app.sh` は `.app` を生成し、`AppIcon.icns`、`vpngate_connect.py`、`Info.plist` を bundle に配置します。
+- `package_app.sh` は未署名・未公証の `.pkg` を `dist/` に生成します。インストール先は `/Applications/VPNGateOneClick.app` です。
+- `install_dependencies.sh` は Homebrew と OpenVPN の準備を補助します。
+- 他の Mac では `/opt/homebrew/sbin/openvpn` を前提とします。未導入なら `brew install openvpn` が必要です。
+- 初回起動時は Gatekeeper 警告により、右クリックして `開く` が必要になる場合があります。
+- 管理者権限が必要です。`Admin Mode` は `Ask Every Time / Use Passwordless Sudo if Configured / Developer Manual Mode` の3種類です。
+- Passwordless Sudo は開発機向けで、正式配布では推奨しません。
+- 正式版では Developer ID 署名、notarization、privileged helper tool が必要です。
 - アプリ経由の前に Python CLI 単体でも切り分けできます。
   - `sudo python3 vpngate_connect.py --country US --top 10 --connect --openvpn-path /opt/homebrew/sbin/openvpn`
   - `sudo python3 vpngate_connect.py --country KR --top 10 --connect --openvpn-path /opt/homebrew/sbin/openvpn`

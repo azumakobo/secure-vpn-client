@@ -1,0 +1,35 @@
+VPNGateOneClick インストール手順
+================================
+
+1. このアプリについて
+- VPN Gate の OpenVPN サーバーへ接続する macOS メニューバーアプリです。
+- VPN Gate はボランティア提供サーバーなので、国・速度・接続可否は時間で変わります。
+- Japan / Korea は比較的成功しやすく、United States など候補数が少ない国は失敗することがあります。
+
+2. 必要条件
+- macOS
+- Homebrew
+- OpenVPN
+- 管理者権限
+
+3. OpenVPN の準備
+- まとめて準備する場合:
+  chmod +x install_dependencies.sh
+  ./install_dependencies.sh
+- 手動で入れる場合:
+  brew install openvpn
+
+4. pkg のインストール
+- VPNGateOneClick-0.1.0.pkg を開きます。
+- /Applications/VPNGateOneClick.app にインストールされます。
+
+5. 起動方法
+- Applications から VPNGateOneClick.app を開きます。
+- Gatekeeper 警告が出る場合は右クリックして「開く」を使ってください。
+
+6. アンインストール
+- sudo rm -rf /Applications/VPNGateOneClick.app
+
+7. トラブル時
+- sudo pkill openvpn
+- sudo pkill -f vpngate_connect.py
