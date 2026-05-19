@@ -81,11 +81,11 @@ final class VPNConnectionMonitor {
                     requestedCountryName: context.countryName,
                     exitIPv4: result.exitIPv4 ?? currentIPv4,
                     verifiedCountryCode: result.verifiedCountryCode,
-                    openvpnPID: result.pid
+                    openvpnPID: result.openvpnPID
                 )
             }
             if result.status == "failed" {
-                return .failed(message: result.reason ?? "Connection failed")
+                return .failed(message: failureMessage(from: result, context: context))
             }
         }
 
@@ -133,7 +133,15 @@ final class VPNConnectionMonitor {
         return .stillConnecting(ip: currentIPv4)
     }
 
-    private static func parseResultLine(from logText: String) -> (status: String, countryCode: String?, exitIPv4: String?, verifiedCountryCode: String?, pid: Int?, reason: String?)? {
+    private static func parseResultLine(from logText: String) -> (
+        status: String,
+        countryCode: String?,
+        exitIPv4: String?,
+        verifiedCountryCode: String?,
+        openvpnPID: Int?,
+        reason: String?,
+        tried: Int?
+    )? {
         let lines = logText.split(separator: "\n").reversed()
         for rawLine in lines {
             let line = String(rawLine)
@@ -146,11 +154,38 @@ final class VPNConnectionMonitor {
                 countryCode: mapping["country"],
                 exitIPv4: mapping["ip"],
                 verifiedCountryCode: mapping["verified_country"],
-                pid: mapping["pid"].flatMap(Int.init),
-                reason: mapping["reason"]
+                openvpnPID: (mapping["openvpn_pid"] ?? mapping["pid"]).flatMap(Int.init),
+                reason: mapping["reason"],
+                tried: mapping["tried"].flatMap(Int.init)
             )
         }
         return nil
+    }
+
+    private static func failureMessage(
+        from result: (
+            status: String,
+            countryCode: String?,
+            exitIPv4: String?,
+            verifiedCountryCode: String?,
+            openvpnPID: Int?,
+            reason: String?,
+            tried: Int?
+        ),
+        context: ConnectionMonitorContext
+    ) -> String {
+        if let reason = result.reason,
+           let countryCode = result.countryCode,
+           reason == "no verified \(countryCode) exit found" {
+            let tried = result.tried ?? context.topCandidates
+            let lastExit = result.verifiedCountryCode ?? "Unknown"
+            return "Failed: no verified \(countryCode) exit found. Tried \(tried) candidates. Last exit country: \(lastExit). Try disabling Strict Exit Country Mode or choose another country."
+        }
+        if let reason = result.reason,
+           reason.hasPrefix("all ") {
+            return "Failed: \(reason). Try Refresh Server List."
+        }
+        return result.reason ?? "Connection failed"
     }
 
     private static func parseKeyValuePayload(_ payload: String) -> [String: String] {

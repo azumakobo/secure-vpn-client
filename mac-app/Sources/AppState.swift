@@ -14,6 +14,7 @@ struct RealConnectContext: Sendable {
     let candidateTimeout: Int
     let preferTCP443: Bool
     let preferUDP: Bool
+    let strictExitCountryMode: Bool
     let launcherLogPath: String
 }
 
@@ -51,6 +52,7 @@ final class AppState: ObservableObject {
     @Published var candidateTimeout = 20
     @Published var preferTCP443 = false
     @Published var preferUDP = false
+    @Published var strictExitCountryMode = true
     @Published var showUnavailableCountries = true
     @Published var requestedCountryCode: String?
     @Published var requestedCountryName: String?
@@ -163,18 +165,8 @@ final class AppState: ObservableObject {
             return
         }
 
-        let connectWarning = NSAlert()
-        connectWarning.messageText = "Before Connecting"
-        connectWarning.informativeText = "If another OpenVPN session is already running outside this app, stop it first or use Force Cleanup after a failed disconnect."
-        connectWarning.addButton(withTitle: "Continue")
-        connectWarning.addButton(withTitle: "Cancel")
-        guard connectWarning.runModal() == .alertFirstButtonReturn else {
-            updateStatus("Idle")
-            return
-        }
-
         connectionState = .preparing(requestedCountryCode: countryCode, requestedCountryName: countryName)
-        updateStatus("Preparing \(countryName)...")
+        updateStatus("Cleaning previous VPN...")
         startRealConnect(scriptURL: scriptURL, countryCode: countryCode, countryName: countryName)
     }
 
@@ -195,14 +187,8 @@ final class AppState: ObservableObject {
         stopConnectionMonitor()
 
         let launcherLogPath = launcherLogURL.path
-        let shellCommand = runtimeService.disconnectCommand()
-        let usingPIDFile = FileManager.default.fileExists(atPath: runtimeService.pidURL.path)
-
-        if usingPIDFile {
-            appendText("Attempting to stop openvpn by pid file\n", to: launcherLogURL)
-        } else {
-            appendText("Attempting fallback pkill openvpn\n", to: launcherLogURL)
-        }
+        let shellCommand = runtimeCleanupCommand(scriptPath: bundledPythonScriptURL?.path)
+        appendText("Attempting runtime-scoped cleanup for disconnect\n", to: launcherLogURL)
 
         VPNRuntimeService.runAdminShellCommand(
             shellCommand: shellCommand,
@@ -233,29 +219,25 @@ final class AppState: ObservableObject {
         stopConnectionMonitor()
         currentProcess?.terminate()
         currentProcess = nil
-        let launcherLogPath = launcherLogURL.path
-        let shellCommand = runtimeService.disconnectCommand()
+        updateStatus("Cleaning previous VPN...")
 
-        VPNRuntimeService.runAdminShellCommand(
-            shellCommand: shellCommand,
-            launcherLogPath: launcherLogPath,
-            successLog: "Force cleanup command finished\n",
-            failureLog: "Force cleanup failed\n"
-        ) { [weak self] _ in
-            guard let self else { return }
-            self.runtimeService.removeRuntimePIDFiles()
-            self.connectedCountryCode = nil
-            self.connectedCountryName = nil
-            self.requestedCountryCode = nil
-            self.requestedCountryName = nil
-            self.verifiedExitCountryCode = nil
-            self.openvpnPID = nil
-            self.pendingCountryCode = nil
-            self.pendingCountryName = nil
-            self.didNotifyConnected = false
-            self.isProcessRunning = false
-            self.connectionState = .idle
-            self.updateStatus("Cleanup requested")
+        let shellCommand = runtimeCleanupCommand(
+            scriptPath: bundledPythonScriptURL?.path
+        )
+        let launcherLogPath = launcherLogURL.path
+
+        DispatchQueue.global(qos: .utility).async {
+            let success = VPNRuntimeService.runAdminShellCommandSync(
+                shellCommand: shellCommand,
+                launcherLogPath: launcherLogPath,
+                successLog: "Force cleanup command finished\n",
+                failureLog: "Force cleanup failed\n"
+            )
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.resetRuntimeConnectionState()
+                self.updateStatus(success ? "Cleanup completed" : "Cleanup completed with warnings")
+            }
         }
     }
 
@@ -282,10 +264,11 @@ final class AppState: ObservableObject {
 
     func openLatestLog() {
         let candidates = [
-            currentOpenVPNLogURL,
-            currentLogFileURL,
             runtimeService.latestLog(in: runtimeService.logsURL),
+            currentOpenVPNLogURL,
             latestLog(in: logsDirectoryURL),
+            currentLogFileURL,
+            launcherLogURL,
         ].compactMap { $0 }
 
         guard let target = candidates.first else {
@@ -307,6 +290,10 @@ final class AppState: ObservableObject {
         if enabled {
             preferTCP443 = false
         }
+    }
+
+    func setStrictExitCountryMode(_ enabled: Bool) {
+        strictExitCountryMode = enabled
     }
 
     func setTopCandidates(_ value: Int) {
@@ -450,10 +437,25 @@ final class AppState: ObservableObject {
         let triedCount = min(listedCount > 0 ? listedCount : context.topCandidates, context.topCandidates)
         let pythonArgsDescription = describePythonConnectArguments(context: context)
         let baselineIPv4 = self.baselineIPv4
+        let cleanupCommand = runtimeCleanupCommand(scriptPath: context.scriptPath)
 
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 VPNRuntimeService.appendText("Background real connect started\n", toPath: context.launcherLogPath)
+                let cleanupSuccess = VPNRuntimeService.runAdminShellCommandSync(
+                    shellCommand: cleanupCommand,
+                    launcherLogPath: context.launcherLogPath,
+                    successLog: "Pre-connect cleanup command finished\n",
+                    failureLog: "Pre-connect cleanup failed\n"
+                )
+                guard cleanupSuccess else {
+                    Task { @MainActor in
+                        self.resetRuntimeConnectionState(clearRequest: false)
+                        self.connectionState = .failed(message: "Runtime cleanup failed")
+                        self.updateStatus("Failed: runtime cleanup did not complete. Use Force Cleanup and open the latest log.")
+                    }
+                    return
+                }
                 try runtimeService.prepareRuntimeDirectories()
                 let runtimeLogURL = runtimeService.makeRuntimeProcessLogURL(countryCode: countryCode)
                 VPNRuntimeService.appendText(
@@ -487,21 +489,24 @@ final class AppState: ObservableObject {
                     candidateTimeout: context.candidateTimeout,
                     preferTCP443: context.preferTCP443,
                     preferUDP: context.preferUDP,
+                    strictExitCountry: context.strictExitCountryMode,
                     openvpnPath: context.openvpnPath,
                     outputBaseDir: context.runtimeBasePath,
                     logPath: runtimeLogURL.path
                 )
                 VPNRuntimeService.appendText("Runtime script written\n", toPath: context.launcherLogPath)
                 VPNRuntimeService.appendText("pid file path: \(runtimeService.pidURL.path)\n", toPath: context.launcherLogPath)
+                VPNRuntimeService.appendText("wrapper pid file path: \(runtimeService.wrapperPIDURL.path)\n", toPath: context.launcherLogPath)
 
-        VPNRuntimeService.runAdminShellCommand(
-            shellCommand: VPNRuntimeService.shellQuote(runtimeService.runScriptURL.path),
-            launcherLogPath: context.launcherLogPath,
-            successLog: "Admin osascript returned\n",
-            failureLog: "Error if any: failed to start admin script\n"
-                ) { [weak self] success in
+                let launchSuccess = VPNRuntimeService.runAdminShellCommandSync(
+                    shellCommand: VPNRuntimeService.shellQuote(runtimeService.runScriptURL.path),
+                    launcherLogPath: context.launcherLogPath,
+                    successLog: "Admin osascript returned\n",
+                    failureLog: "Error if any: failed to start admin script\n"
+                )
+                Task { @MainActor [weak self] in
                     guard let self else { return }
-                    if success {
+                    if launchSuccess {
                         self.currentOpenVPNLogURL = runtimeLogURL
                         self.pendingCountryCode = countryCode
                         self.pendingCountryName = countryName
@@ -517,7 +522,7 @@ final class AppState: ObservableObject {
                             openvpnLogPath: runtimeLogURL.path
                         )
                     } else {
-                        self.isProcessRunning = false
+                        self.resetRuntimeConnectionState(clearRequest: false)
                         self.connectedCountryCode = nil
                         self.connectedCountryName = nil
                         self.connectionState = .failed(message: "Failed to start admin script")
@@ -531,9 +536,7 @@ final class AppState: ObservableObject {
                     toPath: context.launcherLogPath
                 )
                 Task { @MainActor in
-                    self.isProcessRunning = false
-                    self.connectedCountryCode = nil
-                    self.connectedCountryName = nil
+                    self.resetRuntimeConnectionState(clearRequest: false)
                     self.connectionState = .failed(message: "Background real connect failed")
                     self.updateStatus("Failed")
                     self.showAlert(title: "Connection failed", message: "Open Latest Log for details.")
@@ -559,6 +562,7 @@ final class AppState: ObservableObject {
             candidateTimeout: candidateTimeout,
             preferTCP443: preferTCP443,
             preferUDP: preferUDP,
+            strictExitCountryMode: strictExitCountryMode,
             launcherLogPath: launcherLogURL.path
         )
         appendText("RealConnectContext built on main actor\n", to: launcherLogURL)
@@ -806,7 +810,12 @@ final class AppState: ObservableObject {
         if context.preferUDP {
             arguments.append("--prefer-udp")
         }
+        if context.strictExitCountryMode {
+            arguments.append("--strict-exit-country")
+        }
         arguments.append(contentsOf: ["--openvpn-path", context.openvpnPath])
+        arguments.append(contentsOf: ["--pid-file", "/tmp/vpngate-oneclick-runtime/openvpn.pid"])
+        arguments.append(contentsOf: ["--wrapper-pid-file", "/tmp/vpngate-oneclick-runtime/wrapper.pid"])
         arguments.append(contentsOf: ["--output-base-dir", context.runtimeBasePath])
         return arguments
     }
@@ -948,6 +957,38 @@ final class AppState: ObservableObject {
             return nil
         }
         return Int(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private func runtimeCleanupCommand(scriptPath: String?) -> String {
+        var scriptPaths: [String] = []
+        if let scriptPath {
+            scriptPaths.append(scriptPath)
+        }
+        scriptPaths.append(repoRootURL.appendingPathComponent("vpngate_connect.py").path)
+        return runtimeService.runtimeCleanupCommand(
+            scriptPaths: Array(Set(scriptPaths)),
+            launcherLogPath: launcherLogURL.path
+        )
+    }
+
+    private func resetRuntimeConnectionState(clearRequest: Bool = true) {
+        runtimeService.removeRuntimePIDFiles()
+        currentProcess = nil
+        currentOpenVPNLogURL = nil
+        connectedCountryCode = nil
+        connectedCountryName = nil
+        if clearRequest {
+            requestedCountryCode = nil
+            requestedCountryName = nil
+        }
+        verifiedExitCountryCode = nil
+        openvpnPID = nil
+        pendingCountryCode = nil
+        pendingCountryName = nil
+        didNotifyConnected = false
+        isProcessRunning = false
+        stopConnectionMonitor()
+        connectionState = .idle
     }
 
     private func handleDryRunTermination(_ process: Process) {

@@ -70,16 +70,23 @@ Xcode が使えない場合は、ローカル開発中の確認として `swift 
 - `Top Candidates` は `3 / 5 / 10 / 20` から選べます。初期値は `10` です。
 - `Candidate Timeout` は `10 / 20 / 30 sec` から選べます。初期値は `20 sec` です。
 - `Prefer TCP 443 when available` は TCP 443 候補を優先する設定で、UDP 候補を除外するフィルタではありません。
+- `Strict Exit Country Mode` は初期値 ON です。外部IP判定の国コードが requested country と一致しない candidate は捨てて次候補へ進みます。
 - real-connect は `/tmp/vpngate-oneclick-runtime/run_openvpn.sh` から OpenVPN をバックグラウンド起動します。
 - PID は `/tmp/vpngate-oneclick-runtime/openvpn.pid` で管理します。
+- Python wrapper の PID は `/tmp/vpngate-oneclick-runtime/wrapper.pid` で管理します。
 - real-connect では MainActor 上で実行パスを先に解決し、バックグラウンド処理にはパス文字列だけを渡します。
 - これは Swift Concurrency の actor isolation 違反を避けるためです。
 - 機能は維持したまま、監視処理を `VPNConnectionMonitor` へ分離しています。
 - background 処理は `Sendable` な context だけを扱い、UI 更新は MainActor に戻して行います。
 - Requested country と verified exit country は一致しない場合があります。
+- VPN Gate の `CountryShort` は登録国であり、実際の外部IP判定と一致しない場合があります。
 - VPN Gate の出口 IP 所在地は `ipinfo.io` など外部 IP 判定サービスに依存するため、表示は近似値です。
+- United States は候補数が少ない時があり、外部IP判定では `GB` / `JP` / `KR` などに見える場合があります。
+- `Strict Exit Country Mode` を ON にすると、このような candidate は失敗扱いで次候補へ進みます。
+- `Strict Exit Country Mode` を OFF にすると、country mismatch を警告付き成功として使えます。
 - `Current IPv4` は `Check IPv4` 実行時と接続成功時に更新します。
 - `Disconnect` は PID ファイルを優先し、PID がない場合のみ fallback として `pkill openvpn` を使います。
+- 開発版では real-connect 前に runtime 由来プロセスを cleanup し、`1 app = 1 active VPN connection` に制限します。
 - アプリ経由の前に Python CLI 単体でも切り分けできます。
   - `sudo python3 vpngate_connect.py --country US --top 10 --connect --openvpn-path /opt/homebrew/sbin/openvpn`
   - `sudo python3 vpngate_connect.py --country KR --top 10 --connect --openvpn-path /opt/homebrew/sbin/openvpn`
@@ -142,7 +149,10 @@ python3 vpngate_connect.py --country JP --top 3 --connect --openvpn-path /opt/ho
 - 開発版ではアプリ終了後も OpenVPN プロセスが残る可能性があります。
 - 国を切り替える前に `Disconnect` または `Force Cleanup` を使ってください。
 - うまく切れない場合は手動で `sudo pkill openvpn` を実行してください。
+- それでも wrapper が残る場合は `sudo pkill -f vpngate_connect.py` を最終手段として使ってください。
+- `Strict Exit Country Mode` が ON の場合、US のように候補数が少ない国は接続成功前に全候補が弾かれて失敗することがあります。
 - プロセス管理は正式版で privileged helper tool へ移行予定です。
+- このアプリは VPN Gate のボランティアサーバーを使うため、国・速度・死活は時点で変わります。
 
 ## 今後の課題
 

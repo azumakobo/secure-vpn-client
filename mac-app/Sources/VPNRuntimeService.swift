@@ -42,6 +42,7 @@ struct VPNRuntimeService {
         candidateTimeout: Int,
         preferTCP443: Bool,
         preferUDP: Bool,
+        strictExitCountry: Bool,
         openvpnPath: String,
         outputBaseDir: String,
         logPath: String
@@ -60,6 +61,8 @@ struct VPNRuntimeService {
             Self.shellQuote(openvpnPath),
             "--pid-file",
             Self.shellQuote(pidURL.path),
+            "--wrapper-pid-file",
+            Self.shellQuote(wrapperPIDURL.path),
             "--output-base-dir",
             Self.shellQuote(outputBaseDir),
         ]
@@ -69,6 +72,9 @@ struct VPNRuntimeService {
         if preferUDP {
             commandParts.append("--prefer-udp")
         }
+        if strictExitCountry {
+            commandParts.append("--strict-exit-country")
+        }
         let command = commandParts.joined(separator: " ")
         let script = """
         #!/bin/zsh
@@ -76,7 +82,6 @@ struct VPNRuntimeService {
         cd \(Self.shellQuote(baseURL.path))
         mkdir -p generated logs
         \(command) >> \(Self.shellQuote(logPath)) 2>&1 &
-        echo $! > \(Self.shellQuote(pidURL.path))
         exit 0
         """
         try script.write(to: runScriptURL, atomically: true, encoding: .utf8)
@@ -84,10 +89,106 @@ struct VPNRuntimeService {
     }
 
     func disconnectCommand() -> String {
-        if FileManager.default.fileExists(atPath: pidURL.path) {
-            return "if [ -f \(Self.shellQuote(pidURL.path)) ]; then pid=$(cat \(Self.shellQuote(pidURL.path))); kill -TERM \"$pid\" 2>/dev/null || true; sleep 2; kill -0 \"$pid\" 2>/dev/null && kill -KILL \"$pid\" 2>/dev/null || true; rm -f \(Self.shellQuote(pidURL.path)); else pkill openvpn; fi"
+        runtimeCleanupCommand(
+            scriptPaths: [],
+            launcherLogPath: nil
+        )
+    }
+
+    func runtimeCleanupCommand(
+        scriptPaths: [String],
+        launcherLogPath: String?
+    ) -> String {
+        let openvpnPIDPath = Self.shellQuote(pidURL.path)
+        let wrapperPIDPath = Self.shellQuote(wrapperPIDURL.path)
+        let generatedPattern = Self.shellQuote(generatedURL.path)
+        let logPath = launcherLogPath.map(Self.shellQuote)
+        let scriptPatterns = scriptPaths
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .map(Self.shellQuote)
+
+        let scriptPatternLines = scriptPatterns.isEmpty
+            ? "        :\n"
+            : scriptPatterns.map { "        cleanup_wrapper_pattern \($0)\n" }.joined()
+        let scriptCountLines = scriptPatterns.isEmpty
+            ? "        :\n"
+            : scriptPatterns.map { "        collect_wrapper_count \($0)\n" }.joined()
+
+        let logFunction: String
+        if let logPath {
+            logFunction = """
+            log_line() {
+              printf '%s\\n' "$1" >> \(logPath)
+            }
+            """
+        } else {
+            logFunction = """
+            log_line() {
+              :
+            }
+            """
         }
-        return "pkill openvpn"
+
+        return """
+        \(logFunction)
+        stop_pid_file() {
+          pid_file="$1"
+          label="$2"
+          if [ -f "$pid_file" ]; then
+            pid=$(cat "$pid_file" 2>/dev/null || true)
+            if [ -n "$pid" ]; then
+              log_line "stopping $label pid=$pid"
+              kill -TERM "$pid" 2>/dev/null || true
+              sleep 2
+              kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+            fi
+          fi
+        }
+        cleanup_openvpn_pattern() {
+          pattern="$1"
+          if pgrep -f "$pattern" >/dev/null 2>&1; then
+            log_line "runtime openvpn cleanup by path pattern"
+            pkill -TERM -f "$pattern" || true
+            sleep 2
+            pgrep -f "$pattern" >/dev/null 2>&1 && pkill -KILL -f "$pattern" || true
+          fi
+        }
+        cleanup_wrapper_pattern() {
+          pattern="$1"
+          if pgrep -f "$pattern" >/dev/null 2>&1; then
+            log_line "runtime wrapper cleanup by path pattern"
+            pkill -TERM -f "$pattern" || true
+            sleep 2
+            pgrep -f "$pattern" >/dev/null 2>&1 && pkill -KILL -f "$pattern" || true
+          fi
+        }
+        collect_openvpn_count() {
+          pattern="$1"
+          pgrep -f "$pattern" 2>/dev/null || true
+        }
+        collect_wrapper_count() {
+          pattern="$1"
+          pgrep -f "$pattern" 2>/dev/null || true
+        }
+        log_line "pre-connect cleanup started"
+        stop_pid_file \(openvpnPIDPath) "openvpn"
+        stop_pid_file \(wrapperPIDPath) "wrapper"
+        cleanup_openvpn_pattern \(generatedPattern)
+        """ + scriptPatternLines + """
+        rm -f \(openvpnPIDPath) \(wrapperPIDPath)
+        log_line "removed pid files"
+        remaining_openvpn_count=$(collect_openvpn_count \(generatedPattern) | sort -u | wc -l | tr -d ' ')
+        remaining_wrapper_count=$(
+          {
+        """ + scriptCountLines + """
+          } | sort -u | wc -l | tr -d ' '
+        )
+        log_line "remaining openvpn count ${remaining_openvpn_count}"
+        log_line "remaining wrapper count ${remaining_wrapper_count}"
+        log_line "pre-connect cleanup finished"
+        [ "${remaining_openvpn_count}" = "0" ] && [ "${remaining_wrapper_count}" = "0" ]
+        """
     }
 
     func removePIDFile() {
@@ -124,6 +225,25 @@ struct VPNRuntimeService {
         failureLog: String,
         completion: @escaping @MainActor (Bool) -> Void
     ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let success = runAdminShellCommandSync(
+                shellCommand: shellCommand,
+                launcherLogPath: launcherLogPath,
+                successLog: successLog,
+                failureLog: failureLog
+            )
+            Task { @MainActor in
+                completion(success)
+            }
+        }
+    }
+
+    static func runAdminShellCommandSync(
+        shellCommand: String,
+        launcherLogPath: String,
+        successLog: String,
+        failureLog: String
+    ) -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
         process.arguments = ["-e", "do shell script \(appleScriptStringLiteral(shellCommand)) with administrator privileges"]
@@ -132,26 +252,19 @@ struct VPNRuntimeService {
 
         appendText("osascript started\n", toPath: launcherLogPath)
 
-        DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                try process.run()
-                process.waitUntilExit()
-                Task { @MainActor in
-                    if process.terminationStatus == 0 {
-                        appendText(successLog, toPath: launcherLogPath)
-                        completion(true)
-                    } else {
-                        appendText(failureLog, toPath: launcherLogPath)
-                        completion(false)
-                    }
-                }
-            } catch {
-                Task { @MainActor in
-                    appendText("Error if any: \(error.localizedDescription)\n", toPath: launcherLogPath)
-                    appendText(failureLog, toPath: launcherLogPath)
-                    completion(false)
-                }
+        do {
+            try process.run()
+            process.waitUntilExit()
+            if process.terminationStatus == 0 {
+                appendText(successLog, toPath: launcherLogPath)
+                return true
             }
+            appendText(failureLog, toPath: launcherLogPath)
+            return false
+        } catch {
+            appendText("Error if any: \(error.localizedDescription)\n", toPath: launcherLogPath)
+            appendText(failureLog, toPath: launcherLogPath)
+            return false
         }
     }
 

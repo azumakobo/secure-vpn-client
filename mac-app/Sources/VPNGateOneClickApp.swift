@@ -37,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var candidateTimeoutChoiceItems: [Int: NSMenuItem] = [:]
     private var preferTCPItem: NSMenuItem?
     private var preferUDPItem: NSMenuItem?
+    private var strictExitCountryItem: NSMenuItem?
     private var showUnavailableItem: NSMenuItem?
 
     private let countries = [
@@ -187,6 +188,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         preferUDPItem = udp
         menu.addItem(udp)
 
+        let strictExitCountry = NSMenuItem(
+            title: "Strict Exit Country Mode",
+            action: #selector(toggleStrictExitCountryMode(_:)),
+            keyEquivalent: ""
+        )
+        strictExitCountry.target = self
+        strictExitCountryItem = strictExitCountry
+        menu.addItem(strictExitCountry)
+
         let showUnavailable = NSMenuItem(
             title: "Show unavailable countries",
             action: #selector(toggleShowUnavailableCountries(_:)),
@@ -272,11 +282,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.applyMenuState() }
             .store(in: &cancellables)
+        appState.$strictExitCountryMode
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyMenuState() }
+            .store(in: &cancellables)
         appState.$showUnavailableCountries
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.applyMenuState() }
             .store(in: &cancellables)
         appState.$countryAvailability
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyMenuState() }
+            .store(in: &cancellables)
+        appState.$isProcessRunning
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.applyMenuState() }
             .store(in: &cancellables)
@@ -296,6 +314,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         preferTCPItem?.state = appState.preferTCP443 ? .on : .off
         preferUDPItem?.state = appState.preferUDP ? .on : .off
+        strictExitCountryItem?.state = appState.strictExitCountryMode ? .on : .off
         showUnavailableItem?.state = appState.showUnavailableCountries ? .on : .off
 
         for country in countries {
@@ -303,8 +322,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let isConnected = appState.connectedCountryCode == country.code
             let availability = appState.countryAvailability[country.code]
             let countSuffix = availability.map { " (\($0.totalCount))" } ?? ""
+            let verifiedExitSuffix: String
+            if isConnected,
+               let verifiedExit = appState.verifiedExitCountryCode,
+               verifiedExit != country.code {
+                verifiedExitSuffix = " (Exit: \(verifiedExit))"
+            } else {
+                verifiedExitSuffix = ""
+            }
             if isConnected {
-                item.title = "\(country.name) — Disconnect\(countSuffix)"
+                item.title = "\(country.name) — Disconnect\(countSuffix)\(verifiedExitSuffix)"
             } else if let availability, availability.totalCount == 0 {
                 item.title = "\(country.name) — No server"
             } else if let availability {
@@ -314,7 +341,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             item.state = isConnected ? .on : .off
             let isUnavailable = availability?.totalCount == 0
-            item.isEnabled = isConnected || availability == nil || !isUnavailable
+            let canUseCountry = isConnected || availability == nil || !isUnavailable
+            item.isEnabled = canUseCountry && !appState.isProcessRunning
             item.isHidden = !appState.showUnavailableCountries && isUnavailable && !isConnected
         }
         logMenuRebuilt()
@@ -358,11 +386,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.addButton(withTitle: "Cancel")
             let response = alert.runModal()
             if response == .alertFirstButtonReturn {
-                appState.disconnect(
-                    nextCountryCode: country.code,
-                    nextCountryName: country.name,
-                    suppressAlert: true
-                )
+                appState.connect(countryCode: country.code, countryName: country.name)
             }
             return
         }
@@ -394,6 +418,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appState.setPreferUDP(!appState.preferUDP)
         applyMenuState()
         appState.refreshServerList()
+    }
+
+    @objc
+    private func toggleStrictExitCountryMode(_ sender: NSMenuItem) {
+        appState.setStrictExitCountryMode(!appState.strictExitCountryMode)
+        applyMenuState()
     }
 
     @objc

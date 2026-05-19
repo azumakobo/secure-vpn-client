@@ -25,6 +25,7 @@ REQUEST_TIMEOUT_SECONDS = 20
 DEFAULT_CANDIDATE_TIMEOUT_SECONDS = 20
 _ACTIVE_OPENVPN_PROCESS: Optional[subprocess.Popen[str]] = None
 _ACTIVE_PID_FILE: Optional[Path] = None
+_ACTIVE_WRAPPER_PID_FILE: Optional[Path] = None
 
 
 class VpnGateError(Exception):
@@ -80,6 +81,7 @@ class ConnectResult:
     exit_ip: Optional[str]
     verified_country: Optional[str]
     openvpn_pid: Optional[int]
+    wrapper_pid: Optional[int]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -143,6 +145,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--pid-file",
         help="接続成功時に openvpn PID を保存するファイルパス",
+    )
+    parser.add_argument(
+        "--wrapper-pid-file",
+        help="起動中の Python wrapper PID を保存するファイルパス",
+    )
+    parser.add_argument(
+        "--strict-exit-country",
+        action="store_true",
+        help="接続後の外部IP国判定が requested country と一致しない候補を失敗扱いにして次候補へ進む",
     )
     return parser
 
@@ -466,6 +477,19 @@ def fetch_exit_country_code() -> Optional[str]:
     return text.upper() if text else None
 
 
+def write_pid_file(path: Optional[Path], pid: int) -> None:
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{pid}\n", encoding="utf-8")
+
+
+def remove_pid_file(path: Optional[Path]) -> None:
+    if path is None:
+        return
+    path.unlink(missing_ok=True)
+
+
 def sanitize_filename(text: str) -> str:
     return "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in text)
 
@@ -587,10 +611,14 @@ def validate_config_file_access(config_path: Path) -> None:
 
 def connect_openvpn(
     candidate: RankedServer,
+    candidate_index: int,
     config_path: Path,
+    requested_country_code: str,
     openvpn_path_arg: Optional[str],
     candidate_timeout: int,
     pid_file: Optional[Path],
+    wrapper_pid: Optional[int],
+    strict_exit_country: bool,
 ) -> ConnectResult:
     global _ACTIVE_OPENVPN_PROCESS, _ACTIVE_PID_FILE
     openvpn_path = resolve_openvpn_path(openvpn_path_arg)
@@ -638,21 +666,59 @@ def connect_openvpn(
                 if (not connected) and "Initialization Sequence Completed" in line:
                     connected = True
                     openvpn_pid = process.pid
-                    if pid_file:
-                        pid_file.parent.mkdir(parents=True, exist_ok=True)
-                        pid_file.write_text(f"{openvpn_pid}\n", encoding="utf-8")
+                    write_pid_file(pid_file, openvpn_pid)
                     exit_ip = fetch_exit_ipv4()
                     verified_country = fetch_exit_country_code()
+                    if strict_exit_country and verified_country != requested_country_code:
+                        mismatch_line = (
+                            f"candidate {candidate_index} connected but exit country mismatch: "
+                            f"requested={requested_country_code} verified={verified_country or 'UNKNOWN'}; "
+                            "trying next candidate\n"
+                        )
+                        sys.stdout.write(mismatch_line)
+                        sys.stdout.flush()
+                        logging.warning(mismatch_line.strip())
+                        result_line = (
+                            "VPNGATE_RESULT "
+                            "status=candidate_mismatch "
+                            f"country={requested_country_code} "
+                            f"verified_country={verified_country or ''} "
+                            f"candidate={candidate_index} "
+                            "action=retry\n"
+                        )
+                        sys.stdout.write(result_line)
+                        sys.stdout.flush()
+                        logging.warning(result_line.strip())
+                        process.terminate()
+                        try:
+                            process.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait(timeout=10)
+                        remove_pid_file(pid_file)
+                        return ConnectResult(
+                            return_code=0,
+                            reason=(
+                                f"exit country mismatch: requested {requested_country_code}, "
+                                f"verified {verified_country or 'UNKNOWN'}"
+                            ),
+                            connected=False,
+                            exit_ip=exit_ip,
+                            verified_country=verified_country,
+                            openvpn_pid=None,
+                            wrapper_pid=wrapper_pid,
+                        )
                     remote_value = f"{candidate.remote_host}:{candidate.remote_port}" if candidate.remote_host else ""
                     result_line = (
                         "VPNGATE_RESULT "
                         f"status=connected "
-                        f"country={candidate.record.country_short} "
-                        f"host={candidate.record.host_name} "
-                        f"ip={exit_ip or ''} "
+                        f"country={requested_country_code} "
                         f"verified_country={verified_country or ''} "
+                        f"ip={exit_ip or ''} "
+                        f"host={candidate.record.host_name} "
                         f"remote={remote_value} "
-                        f"pid={openvpn_pid}\n"
+                        f"openvpn_pid={openvpn_pid or 0} "
+                        f"wrapper_pid={wrapper_pid or 0}\n"
                     )
                     sys.stdout.write(result_line)
                     sys.stdout.flush()
@@ -662,6 +728,7 @@ def connect_openvpn(
             return_code = process.poll()
             if return_code is not None:
                 reason = summarize_openvpn_failure("".join(output_lines), return_code)
+                remove_pid_file(pid_file)
                 return ConnectResult(
                     return_code=return_code,
                     reason=reason,
@@ -669,6 +736,7 @@ def connect_openvpn(
                     exit_ip=exit_ip,
                     verified_country=verified_country,
                     openvpn_pid=openvpn_pid,
+                    wrapper_pid=wrapper_pid,
                 )
 
             if (not connected) and (time.monotonic() - start_time) > candidate_timeout:
@@ -687,6 +755,7 @@ def connect_openvpn(
                     exit_ip=None,
                     verified_country=None,
                     openvpn_pid=None,
+                    wrapper_pid=wrapper_pid,
                 )
 
             time.sleep(0.2)
@@ -698,13 +767,18 @@ def connect_openvpn(
 def connect_with_failover(
     candidates: Sequence[RankedServer],
     generated_dir: Path,
+    requested_country_code: str,
     openvpn_path_arg: Optional[str],
     candidate_timeout: int,
     pid_file: Optional[Path],
+    wrapper_pid: Optional[int],
+    strict_exit_country: bool,
     initial_config: Optional[tuple[RankedServer, Path]] = None,
 ) -> tuple[Path, int]:
     last_error: Optional[VpnGateError] = None
     last_reason = "unknown error"
+    last_verified_country: Optional[str] = None
+    saw_strict_mismatch = False
     initial_host = initial_config[0].record.host_name if initial_config else None
     selected_candidates = list(candidates)
     openvpn_path = resolve_openvpn_path(openvpn_path_arg)
@@ -736,10 +810,14 @@ def connect_with_failover(
         try:
             result = connect_openvpn(
                 candidate,
+                index,
                 config_path,
+                requested_country_code,
                 openvpn_path,
                 candidate_timeout,
                 pid_file,
+                wrapper_pid,
+                strict_exit_country,
             )
         except VpnGateError as exc:
             last_error = exc
@@ -753,6 +831,10 @@ def connect_with_failover(
         if result.connected:
             return config_path, result.return_code
         last_reason = result.reason
+        if result.verified_country:
+            last_verified_country = result.verified_country
+        if result.reason.startswith("exit country mismatch:"):
+            saw_strict_mismatch = True
         logging.warning(
             "candidate %s failed: %s (host=%s)",
             index,
@@ -768,17 +850,37 @@ def connect_with_failover(
     if last_error:
         raise last_error
     country_name = selected_candidates[0].record.country_long if selected_candidates else "unknown"
+    country_short = requested_country_code if selected_candidates else ""
+    if strict_exit_country and (saw_strict_mismatch or last_verified_country):
+        failure_reason = f"no verified {requested_country_code} exit found"
+        result_line = (
+            "VPNGATE_RESULT "
+            f"status=failed country={country_short} "
+            f"tried={len(selected_candidates)} "
+            f"verified_country={last_verified_country} "
+            f"reason=\"{failure_reason}\"\n"
+        )
+        sys.stdout.write(result_line)
+        sys.stdout.flush()
+        logging.error(result_line.strip())
+        raise VpnGateError(
+            f"Failed: no verified {requested_country_code} exit found. "
+            f"Tried {len(selected_candidates)} candidates. "
+            f"Last exit country: {last_verified_country}. "
+            "Try disabling Strict Exit Country Mode or choose another country."
+        )
     result_line = (
         "VPNGATE_RESULT "
-        f"status=failed country={selected_candidates[0].record.country_short if selected_candidates else ''} "
-        f"tried={len(selected_candidates)} reason=\"{last_reason}\"\n"
+        f"status=failed country={country_short} "
+        f"tried={len(selected_candidates)} reason=\"all {country_name} candidates failed\"\n"
     )
     sys.stdout.write(result_line)
     sys.stdout.flush()
     logging.error(result_line.strip())
     raise VpnGateError(
-        f"Failed: {country_name} has {len(candidates)} listed candidates. "
-        f"Tried {len(selected_candidates)}. All failed. Last reason: {last_reason}"
+        f"Failed: all {country_name} candidates failed. "
+        f"Tried {len(selected_candidates)} candidates. "
+        f"Last reason: {last_reason}. Try Refresh Server List."
     )
 
 
@@ -804,7 +906,7 @@ def summarize_openvpn_failure(output_text: str, return_code: int) -> str:
 
 
 def handle_termination_signal(signum: int, _frame: object) -> None:
-    global _ACTIVE_OPENVPN_PROCESS, _ACTIVE_PID_FILE
+    global _ACTIVE_OPENVPN_PROCESS, _ACTIVE_PID_FILE, _ACTIVE_WRAPPER_PID_FILE
     logging.warning("Received signal=%s", signum)
     if _ACTIVE_OPENVPN_PROCESS and _ACTIVE_OPENVPN_PROCESS.poll() is None:
         _ACTIVE_OPENVPN_PROCESS.terminate()
@@ -814,6 +916,8 @@ def handle_termination_signal(signum: int, _frame: object) -> None:
             _ACTIVE_OPENVPN_PROCESS.kill()
     if _ACTIVE_PID_FILE and _ACTIVE_PID_FILE.exists():
         _ACTIVE_PID_FILE.unlink(missing_ok=True)
+    if _ACTIVE_WRAPPER_PID_FILE and _ACTIVE_WRAPPER_PID_FILE.exists():
+        _ACTIVE_WRAPPER_PID_FILE.unlink(missing_ok=True)
     raise SystemExit(128 + signum)
 
 
@@ -840,6 +944,10 @@ def main() -> int:
         signal.signal(signal.SIGTERM, handle_termination_signal)
         signal.signal(signal.SIGINT, handle_termination_signal)
         validate_args(args)
+        wrapper_pid_file = Path(args.wrapper_pid_file).expanduser() if args.wrapper_pid_file else None
+        global _ACTIVE_WRAPPER_PID_FILE
+        _ACTIVE_WRAPPER_PID_FILE = wrapper_pid_file
+        write_pid_file(wrapper_pid_file, os.getpid())
         base_dir = resolve_base_dir(Path(__file__), args.output_base_dir)
         generated_dir, logs_dir = ensure_directories(base_dir)
         log_path = configure_logging(logs_dir)
@@ -894,9 +1002,12 @@ def main() -> int:
             _, return_code = connect_with_failover(
                 candidates[: args.top],
                 generated_dir,
+                country_code,
                 args.openvpn_path,
                 args.candidate_timeout,
                 pid_file,
+                os.getpid(),
+                args.strict_exit_country,
                 initial_config=(best_candidate, output_path),
             )
             if return_code != 0:
@@ -915,6 +1026,8 @@ def main() -> int:
         print("中断されました。", file=sys.stderr)
         logging.warning("Interrupted by user")
         return 130
+    finally:
+        remove_pid_file(_ACTIVE_WRAPPER_PID_FILE)
 
 
 if __name__ == "__main__":
