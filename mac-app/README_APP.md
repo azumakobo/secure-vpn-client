@@ -140,6 +140,9 @@ python3 vpngate_connect.py --country JP --top 3 --connect --openvpn-path /opt/ho
 - KR / US などは TCP / UDP や死活が不安定なため、複数候補を短時間で試す必要があります。
 - Disconnect は原則 PID ファイルの対象だけを停止し、PID がない場合のみ fallback として `pkill openvpn` を使います。
 - 開発版ではアプリ終了後も OpenVPN プロセスが残る可能性があります。
+- 国を切り替える前に `Disconnect` または `Force Cleanup` を使ってください。
+- うまく切れない場合は手動で `sudo pkill openvpn` を実行してください。
+- プロセス管理は正式版で privileged helper tool へ移行予定です。
 
 ## 今後の課題
 

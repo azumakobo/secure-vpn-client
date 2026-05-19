@@ -31,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var exitCountryMenuItem: NSMenuItem?
     private var refreshServersItem: NSMenuItem?
     private var countryMenuItems: [String: NSMenuItem] = [:]
+    private var forceCleanupMenuItem: NSMenuItem?
     private var dryRunItem: NSMenuItem?
     private var topCandidateChoiceItems: [Int: NSMenuItem] = [:]
     private var candidateTimeoutChoiceItems: [Int: NSMenuItem] = [:]
@@ -143,6 +144,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
 
         menu.addItem(withTitle: "Check IPv4", action: #selector(checkIPv4), keyEquivalent: "").target = self
+        let forceCleanupItem = NSMenuItem(title: "Force Cleanup", action: #selector(forceCleanup), keyEquivalent: "")
+        forceCleanupItem.target = self
+        forceCleanupMenuItem = forceCleanupItem
+        menu.addItem(forceCleanupItem)
         menu.addItem(withTitle: "Open Latest Log", action: #selector(openLatestLog), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Open Logs Folder", action: #selector(openLogsFolder), keyEquivalent: "").target = self
 
@@ -366,6 +371,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func checkIPv4() { appState.checkIPv4() }
+    @objc private func forceCleanup() { appState.performForceCleanup() }
     @objc private func openLatestLog() { appState.openLatestLog() }
     @objc private func openLogsFolder() { appState.openLogsFolder() }
     @objc private func refreshServerList() { appState.refreshServerList() }

@@ -112,7 +112,9 @@ final class AppState: ObservableObject {
 
     func logAppStarted() {
         ensureLogsDirectory()
+        runtimeService.removeRuntimePIDFiles()
         appendText("App started\n", to: launcherLogURL)
+        appendText("Startup cleanup removed stale runtime pid files if present\n", to: launcherLogURL)
     }
 
     func logApplicationWillTerminate() {
@@ -158,6 +160,16 @@ final class AppState: ObservableObject {
 
         if dryRun {
             startDryRun(scriptURL: scriptURL, countryCode: countryCode)
+            return
+        }
+
+        let connectWarning = NSAlert()
+        connectWarning.messageText = "Before Connecting"
+        connectWarning.informativeText = "If another OpenVPN session is already running outside this app, stop it first or use Force Cleanup after a failed disconnect."
+        connectWarning.addButton(withTitle: "Continue")
+        connectWarning.addButton(withTitle: "Cancel")
+        guard connectWarning.runModal() == .alertFirstButtonReturn else {
+            updateStatus("Idle")
             return
         }
 
@@ -214,6 +226,37 @@ final class AppState: ObservableObject {
 
     func checkIPv4() {
         refreshExitVerification(showAlertOnSuccess: true)
+    }
+
+    func performForceCleanup() {
+        appendText("Force cleanup requested\n", to: launcherLogURL)
+        stopConnectionMonitor()
+        currentProcess?.terminate()
+        currentProcess = nil
+        let launcherLogPath = launcherLogURL.path
+        let shellCommand = runtimeService.disconnectCommand()
+
+        VPNRuntimeService.runAdminShellCommand(
+            shellCommand: shellCommand,
+            launcherLogPath: launcherLogPath,
+            successLog: "Force cleanup command finished\n",
+            failureLog: "Force cleanup failed\n"
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.runtimeService.removeRuntimePIDFiles()
+            self.connectedCountryCode = nil
+            self.connectedCountryName = nil
+            self.requestedCountryCode = nil
+            self.requestedCountryName = nil
+            self.verifiedExitCountryCode = nil
+            self.openvpnPID = nil
+            self.pendingCountryCode = nil
+            self.pendingCountryName = nil
+            self.didNotifyConnected = false
+            self.isProcessRunning = false
+            self.connectionState = .idle
+            self.updateStatus("Cleanup requested")
+        }
     }
 
     private func refreshExitVerification(showAlertOnSuccess: Bool = false) {

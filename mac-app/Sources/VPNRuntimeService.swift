@@ -19,6 +19,10 @@ struct VPNRuntimeService {
         baseURL.appendingPathComponent("openvpn.pid")
     }
 
+    var wrapperPIDURL: URL {
+        baseURL.appendingPathComponent("wrapper.pid")
+    }
+
     func prepareRuntimeDirectories() throws {
         try FileManager.default.createDirectory(at: generatedURL, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: logsURL, withIntermediateDirectories: true)
@@ -88,6 +92,11 @@ struct VPNRuntimeService {
 
     func removePIDFile() {
         try? FileManager.default.removeItem(at: pidURL)
+    }
+
+    func removeRuntimePIDFiles() {
+        try? FileManager.default.removeItem(at: pidURL)
+        try? FileManager.default.removeItem(at: wrapperPIDURL)
     }
 
     func latestLog(in directory: URL) -> URL? {
