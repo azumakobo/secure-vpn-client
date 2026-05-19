@@ -1,5 +1,18 @@
 import Foundation
 
+enum CleanupStatus: String {
+    case success
+    case warning
+    case failed
+}
+
+struct CleanupReport {
+    let status: CleanupStatus
+    let commandSucceeded: Bool
+    let remainingOpenVPN: Int
+    let remainingWrapper: Int
+}
+
 struct VPNRuntimeService {
     let baseURL = URL(fileURLWithPath: "/tmp/vpngate-oneclick-runtime", isDirectory: true)
 
@@ -187,7 +200,7 @@ struct VPNRuntimeService {
         log_line "remaining openvpn count ${remaining_openvpn_count}"
         log_line "remaining wrapper count ${remaining_wrapper_count}"
         log_line "pre-connect cleanup finished"
-        [ "${remaining_openvpn_count}" = "0" ] && [ "${remaining_wrapper_count}" = "0" ]
+        exit 0
         """
     }
 
@@ -198,6 +211,103 @@ struct VPNRuntimeService {
     func removeRuntimePIDFiles() {
         try? FileManager.default.removeItem(at: pidURL)
         try? FileManager.default.removeItem(at: wrapperPIDURL)
+    }
+
+    func readPID(from url: URL) -> Int? {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+            return nil
+        }
+        return Int(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    func isPIDAlive(_ pid: Int) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/ps")
+        process.arguments = ["-p", String(pid)]
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
+
+    func verifyRuntimeCleanup(scriptPaths: [String]) -> (remainingOpenVPN: Int, remainingWrapper: Int) {
+        let process = Process()
+        let outputPipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/ps")
+        process.arguments = ["-axo", "pid=,command="]
+        process.standardOutput = outputPipe
+        process.standardError = Pipe()
+
+        let liveOpenVPNPID = readPID(from: pidURL).map(isPIDAlive) ?? false
+        let liveWrapperPID = readPID(from: wrapperPIDURL).map(isPIDAlive) ?? false
+
+        do {
+            try process.run()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else {
+                return (
+                    remainingOpenVPN: liveOpenVPNPID ? 1 : 0,
+                    remainingWrapper: liveWrapperPID ? 1 : 0
+                )
+            }
+
+            let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
+            let text = String(decoding: data, as: UTF8.self)
+            let lines = text.split(separator: "\n").map(String.init)
+
+            let matchingOpenVPN = lines.filter { line in
+                line.contains("openvpn") && line.contains(generatedURL.path)
+            }.count
+            let matchingWrapper = lines.filter { line in
+                scriptPaths.contains(where: { line.contains($0) })
+            }.count
+
+            return (
+                remainingOpenVPN: matchingOpenVPN + (liveOpenVPNPID ? 1 : 0),
+                remainingWrapper: matchingWrapper + (liveWrapperPID ? 1 : 0)
+            )
+        } catch {
+            return (
+                remainingOpenVPN: liveOpenVPNPID ? 1 : 0,
+                remainingWrapper: liveWrapperPID ? 1 : 0
+            )
+        }
+    }
+
+    func performRuntimeCleanup(
+        scriptPaths: [String],
+        launcherLogPath: String,
+        successLog: String,
+        failureLog: String
+    ) -> CleanupReport {
+        let commandSucceeded = Self.runAdminShellCommandSync(
+            shellCommand: runtimeCleanupCommand(scriptPaths: scriptPaths, launcherLogPath: launcherLogPath),
+            launcherLogPath: launcherLogPath,
+            successLog: successLog,
+            failureLog: failureLog
+        )
+        let verification = verifyRuntimeCleanup(scriptPaths: scriptPaths)
+        let hasRemaining = verification.remainingOpenVPN > 0 || verification.remainingWrapper > 0
+        let status: CleanupStatus
+        if hasRemaining {
+            status = .failed
+        } else if commandSucceeded {
+            status = .success
+        } else {
+            status = .warning
+        }
+        return CleanupReport(
+            status: status,
+            commandSucceeded: commandSucceeded,
+            remainingOpenVPN: verification.remainingOpenVPN,
+            remainingWrapper: verification.remainingWrapper
+        )
     }
 
     func latestLog(in directory: URL) -> URL? {

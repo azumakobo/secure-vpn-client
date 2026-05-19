@@ -187,7 +187,10 @@ final class AppState: ObservableObject {
         stopConnectionMonitor()
 
         let launcherLogPath = launcherLogURL.path
-        let shellCommand = runtimeCleanupCommand(scriptPath: bundledPythonScriptURL?.path)
+        let shellCommand = runtimeService.runtimeCleanupCommand(
+            scriptPaths: runtimeCleanupScriptPaths(primaryScriptPath: bundledPythonScriptURL?.path),
+            launcherLogPath: launcherLogPath
+        )
         appendText("Attempting runtime-scoped cleanup for disconnect\n", to: launcherLogURL)
 
         VPNRuntimeService.runAdminShellCommand(
@@ -220,23 +223,31 @@ final class AppState: ObservableObject {
         currentProcess?.terminate()
         currentProcess = nil
         updateStatus("Cleaning previous VPN...")
-
-        let shellCommand = runtimeCleanupCommand(
-            scriptPath: bundledPythonScriptURL?.path
-        )
         let launcherLogPath = launcherLogURL.path
+        let scriptPaths = runtimeCleanupScriptPaths(primaryScriptPath: bundledPythonScriptURL?.path)
 
         DispatchQueue.global(qos: .utility).async {
-            let success = VPNRuntimeService.runAdminShellCommandSync(
-                shellCommand: shellCommand,
+            let report = self.runtimeService.performRuntimeCleanup(
+                scriptPaths: scriptPaths,
                 launcherLogPath: launcherLogPath,
                 successLog: "Force cleanup command finished\n",
                 failureLog: "Force cleanup failed\n"
             )
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.appendText(
+                    "cleanup verification remainingOpenVPN=\(report.remainingOpenVPN) remainingWrapper=\(report.remainingWrapper)\n",
+                    to: self.launcherLogURL
+                )
                 self.resetRuntimeConnectionState()
-                self.updateStatus(success ? "Cleanup completed" : "Cleanup completed with warnings")
+                switch report.status {
+                case .success:
+                    self.updateStatus("Cleanup completed")
+                case .warning:
+                    self.updateStatus("Cleanup completed")
+                case .failed:
+                    self.updateStatus("Cleanup failed: remaining runtime process found")
+                }
             }
         }
     }
@@ -437,24 +448,50 @@ final class AppState: ObservableObject {
         let triedCount = min(listedCount > 0 ? listedCount : context.topCandidates, context.topCandidates)
         let pythonArgsDescription = describePythonConnectArguments(context: context)
         let baselineIPv4 = self.baselineIPv4
-        let cleanupCommand = runtimeCleanupCommand(scriptPath: context.scriptPath)
+        let scriptPaths = runtimeCleanupScriptPaths(primaryScriptPath: context.scriptPath)
 
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 VPNRuntimeService.appendText("Background real connect started\n", toPath: context.launcherLogPath)
-                let cleanupSuccess = VPNRuntimeService.runAdminShellCommandSync(
-                    shellCommand: cleanupCommand,
+                VPNRuntimeService.appendText("pre-connect cleanup started\n", toPath: context.launcherLogPath)
+                let cleanupReport = runtimeService.performRuntimeCleanup(
+                    scriptPaths: scriptPaths,
                     launcherLogPath: context.launcherLogPath,
                     successLog: "Pre-connect cleanup command finished\n",
                     failureLog: "Pre-connect cleanup failed\n"
                 )
-                guard cleanupSuccess else {
+                VPNRuntimeService.appendText(
+                    "cleanup verification remainingOpenVPN=\(cleanupReport.remainingOpenVPN) remainingWrapper=\(cleanupReport.remainingWrapper)\n",
+                    toPath: context.launcherLogPath
+                )
+                VPNRuntimeService.appendText(
+                    "pre-connect cleanup result=\(cleanupReport.status.rawValue)\n",
+                    toPath: context.launcherLogPath
+                )
+                if cleanupReport.status == .warning {
+                    VPNRuntimeService.appendText(
+                        "cleanup command warning: cleanup command returned non-zero but no runtime process remains\n",
+                        toPath: context.launcherLogPath
+                    )
+                    VPNRuntimeService.appendText(
+                        "proceeding with connection despite cleanup warnings\n",
+                        toPath: context.launcherLogPath
+                    )
+                }
+                guard cleanupReport.status != .failed else {
+                    VPNRuntimeService.appendText(
+                        "blocking connection because remaining runtime process exists\n",
+                        toPath: context.launcherLogPath
+                    )
                     Task { @MainActor in
                         self.resetRuntimeConnectionState(clearRequest: false)
                         self.connectionState = .failed(message: "Runtime cleanup failed")
                         self.updateStatus("Failed: runtime cleanup did not complete. Use Force Cleanup and open the latest log.")
                     }
                     return
+                }
+                Task { @MainActor in
+                    self.updateStatus("Cleanup completed")
                 }
                 try runtimeService.prepareRuntimeDirectories()
                 let runtimeLogURL = runtimeService.makeRuntimeProcessLogURL(countryCode: countryCode)
@@ -959,16 +996,13 @@ final class AppState: ObservableObject {
         return Int(text.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    private func runtimeCleanupCommand(scriptPath: String?) -> String {
+    private func runtimeCleanupScriptPaths(primaryScriptPath: String?) -> [String] {
         var scriptPaths: [String] = []
-        if let scriptPath {
-            scriptPaths.append(scriptPath)
+        if let primaryScriptPath {
+            scriptPaths.append(primaryScriptPath)
         }
         scriptPaths.append(repoRootURL.appendingPathComponent("vpngate_connect.py").path)
-        return runtimeService.runtimeCleanupCommand(
-            scriptPaths: Array(Set(scriptPaths)),
-            launcherLogPath: launcherLogURL.path
-        )
+        return Array(Set(scriptPaths))
     }
 
     private func resetRuntimeConnectionState(clearRequest: Bool = true) {
