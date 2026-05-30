@@ -1,7 +1,9 @@
 # VPN Gate One-Click CLI
 
+> **Overview (EN):** A macOS tool that turns the public [VPN Gate](https://www.vpngate.net/) academic relay directory into a ready-to-use OpenVPN connection. A Python CLI fetches the official CSV API, ranks public relays by latency/throughput/score, decodes each server's OpenVPN profile into a local `.ovpn`, and (optionally) connects via `openvpn`. A SwiftUI menubar app wraps the CLI for one-click use. It stores no credentials and discards configs that embed authentication. Useful for anyone who wants a quick, scriptable way to test geographic routing or reachability through VPN Gate's free public servers. **Status: stable.**
+
 VPN Gate Academic Experiment の公式CSV APIを使い、指定国の公開中継サーバー候補を取得して、OpenVPN用 `.ovpn` を自動生成する macOS 向け Python CLI です。  
-初期段階では接続エンジンを優先し、デフォルトでは接続せず `.ovpn` 生成まで行います。
+初期段階では接続エンジンを優先し、デフォルトでは接続せず `.ovpn` 生成まで行います。CLI に加えて、ワンクリック操作用の SwiftUI メニューバーアプリ (`mac-app/`) を同梱しています。
 
 ## 特徴
 
@@ -15,13 +17,13 @@ VPN Gate Academic Experiment の公式CSV APIを使い、指定国の公開中�
 - 生成ファイルは `generated/`、ログは `logs/` に timestamp 付きで保存
 - デフォルト動作は dry-run 相当
 
-## 必要環境
+## 必要環境 / Requirements
 
 - macOS
 - Python 3.9 以上
 - OpenVPN 実接続時のみ `openvpn` コマンド
 
-## OpenVPN の導入
+## インストール / Installation (OpenVPN)
 
 Homebrew を使う場合:
 
@@ -38,7 +40,7 @@ openvpn --version
 macOS では `openvpn` 実行時に `sudo` が必要な場合があります。
 OpenVPN 2.5以降では、VPN Gate 側が `AES-128-CBC` を使うサーバーに対して `data-ciphers` 系の追記が必要になる場合があります。本ツールは `.ovpn` 生成時に互換設定を不足分だけ自動追加します。
 
-## 使い方
+## 使い方 / Usage
 
 利用可能な国コード一覧:
 
@@ -126,9 +128,9 @@ sudo python3 vpngate_connect.py --country KR --top 10 --connect --openvpn-path /
 - `auth.txt` は現段階では自動生成しません。
 - ログには過剰な機密情報、IP確認結果、認証情報を保存しません。
 
-## 制限
+## 制限 / Limitations
 
-- 現段階ではGUIやメニューバーアプリは未実装です。
+- メニューバーアプリ (`mac-app/`) は CLI をラップする補助 UI で、主たる検証対象・第一の動作経路は CLI です。
 - `--connect` 実行時の自動再接続制御は最小限で、候補切替の土台だけを実装しています。
 - 接続成功判定は `openvpn` の終了コードに依存します。
 - IPv6 通信は VPN を通らず、そのまま外部へ出る可能性があります。
