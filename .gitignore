@@ -1,11 +1,46 @@
+# ---- Python ----
 __pycache__/
 .pycache/
 *.pyc
+venv/
+.venv/
+
+# ---- macOS ----
 .DS_Store
+
+# ---- Editor / tooling ----
+.vscode/
+.idea/
+.claude/
+
+# ---- Secrets / credentials (never commit) ----
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.cer
+*.crt
+*.mobileprovision
+client.conf
+wg0.conf
+gcp-sa.json
+firebase-adminsdk*.json
+
+# ---- VPN runtime output (generated configs may embed certificates) ----
 generated/*.ovpn
+*.ovpn
 logs/*.log
+*.log
+auth.txt
+
+# ---- Build artifacts ----
+dist/
+build/
 mac-app/.build/
 mac-app/.swiftpm/
 mac-app/VPNGateOneClick.app/
 mac-app/dist/
 mac-app.zip
+*.zip

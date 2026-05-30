@@ -137,3 +137,35 @@ sudo python3 vpngate_connect.py --country KR --top 10 --connect --openvpn-path /
 
 - IPv6 無効化オプションの追加
 - IPv6 リーク警告機能の追加
+
+## 現在の状態 (Status)
+
+安定版 / 完成版 (stable)。CLI と macOS メニューバーアプリ (`mac-app/`) の双方が動作します。
+
+## このリポジトリに含まれないもの (What is not included)
+
+公開リポジトリには、以下は**意図的に含めていません**(`.gitignore` で除外):
+
+- 生成済みの `.ovpn` 設定ファイル (`generated/*.ovpn`) — VPN Gate が配布する共有証明書を含むため、実行時に各自で生成してください。
+- 実行ログ (`logs/*.log`) — 接続先 IP などのローカル実行記録を含むため。
+- ビルド成果物 (`mac-app/.build/`, `mac-app/VPNGateOneClick.app/`, `*.zip`)。
+- 秘密情報・認証情報の類 (本ツールは認証情報をコードに保持しません)。
+
+接続先サーバー情報は固定で同梱しておらず、すべて実行時に VPN Gate 公式 API から取得します。
+
+## セキュリティ上の注意 (Security notes)
+
+- 本ツールは VPN Gate の**匿名公開中継サーバー**を利用します。VPN Gate にはログ保存ポリシーがあるため、機密通信には使用しないでください。
+- パスワード・認証情報はコードにも生成ファイルにも保存しません。`auth-user-pass` などの埋め込み認証ディレクティブを含む設定は保存対象から除外します。
+- 国・地域によっては VPN 利用に法的制限がある場合があります。合法的な利用に限定してください。
+- 実接続 (`--connect`) は `sudo` を要する場合があります。実行前に生成された `.ovpn` を確認してください。
+
+## ライセンス (License)
+
+MIT License — [LICENSE](LICENSE) を参照。
+
+本ツールは [VPN Gate Academic Experiment Project](https://www.vpngate.net/)(筑波大学)の公開 API を利用しますが、本プロジェクトは VPN Gate / 筑波大学とは無関係の独立した非公式ツールです。VPN Gate の利用は同プロジェクトの利用規約に従ってください。
+
+## 開発コンテキスト (Development context)
+
+個人による研究・検証目的で開発した OpenVPN 設定生成・接続補助ツールです。商用提供を前提としません。
